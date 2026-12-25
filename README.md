@@ -91,7 +91,8 @@ All release binaries are built automatically from source via [GitHub Actions](.g
 
 ### Recommended Windows HDR Setup (Optional, for Best Quality)
 - **Enable true 10-bit RGB Full output:** Check `Settings -> System -> Display -> Advanced display` and verify **Bit depth: 10-bit**. If your GPU driver defaults to `8-bit with dithering` or `YCbCr 4:2:2` (common on HDMI TVs), switch to **10 bpc / RGB / Full** in **NVIDIA Control Panel** (`Change resolution -> Use NVIDIA color settings`) or **AMD Adrenalin** (`Display -> Color Depth & Pixel Format`) to eliminate subtle sky/gradient banding.
-- **Calibrate your HDR display (Windows 11):** Run Microsoft's official [**Windows HDR Calibration**](https://apps.microsoft.com/detail/9N7F2SM5D1LR) app (also accessible via `Settings -> System -> Display -> HDR -> HDR display calibration`) to create an accurate min/max luminance profile for your monitor or OLED TV. If you use **Gloam / MHC2 Gamma 2.2** instead, enable **Gloam Gamma 2.2** compensation in this app's tray menu so shadows stay uncrushed.
+- **Calibrate your HDR display (Windows 11):** Run Microsoft's official [**Windows HDR Calibration**](https://apps.microsoft.com/detail/9N7F2SM5D1LR) app (also accessible via `Settings -> System -> Display -> HDR -> HDR display calibration`) to create an accurate min/max luminance profile for your monitor or OLED TV.
+- **Fix washed-out Windows SDR desktop in HDR with [Gloam](https://github.com/halideworks/gloam):** Windows renders SDR apps, browsers, and the desktop in HDR mode using a piecewise sRGB curve instead of pure Gamma 2.2, which makes shadows look washed out/grey on OLEDs. [**Gloam**](https://github.com/halideworks/gloam/releases) fixes this via a hardware MHC2 Gamma 2.2 LUT (also keeping Windows HDR Calibration data). When using Gloam, enable **Gamma compensation (Gloam / MHC2) -> Gamma 2.2** in this app's tray menu so your HDR wallpaper shadows are not crushed by Gloam's LUT.
 
 ---
 
