@@ -106,6 +106,22 @@ All release binaries are built automatically from source via [GitHub Actions](.g
 
 ---
 
+## Where to Get True HDR Wallpapers
+
+Most wallpaper sites host 8-bit SDR images labeled "HDR". Below are verified sources of **real 10/16-bit HDR** images that work directly with `windows-hdr-wallpaper`:
+
+| Source | Formats | Notes |
+| :--- | :--- | :--- |
+| [**HDRWallpaper.com**](https://hdrwallpaper.com) | `.jxr`, Ultra HDR `.jpg` | Free 4K HDR desktop wallpapers (includes a filter for native HDR sources vs upscaled) |
+| [**Poly Haven HDRIs (CC0)**](https://polyhaven.com/hdris) | Radiance `.hdr` | Hundreds of public-domain (CC0) 4K-16K `.hdr` panoramas; open `.hdr` files directly without converting |
+| [**Ultra_HDR_Samples (GitHub)**](https://github.com/MishaalRahmanGH/Ultra_HDR_Samples) | Ultra HDR `.jpg` (Gain Map) | Open collection of real camera Ultra HDR Gain Map photos |
+| [**Greg Benz HDR Gallery**](https://gregbenzphotography.com/hdr/) | Gain Map / `.avif` / `.jxl` | Reference HDR landscape photography and gain-map demos |
+| [**r/OLED_Gaming**](https://www.reddit.com/r/OLED_Gaming/) | `.jxr`, `.png`, `.avif` | Search for community packs such as *"301 HDR screenshots (JXR)"* and HDR OLED showcases |
+
+> **Tip - capture your own in 1 second:** Press **`Win + Alt + PrtScn`** (Xbox Game Bar) in any HDR game or HDR video. Windows saves an uncompressed 16-bit linear scRGB `.jxr` screenshot to `Videos\Captures` that you can apply immediately via right-click -> **Set as HDR Wallpaper**.
+
+---
+
 ## System Requirements &amp; Honest Limitations
 
 To set realistic expectations before you install:
