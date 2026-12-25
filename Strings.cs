@@ -61,6 +61,7 @@ internal static class Strings
     public static string LanguageMenu => IsRu ? "Язык" : "Language";
     public static string LanguageAuto => IsRu ? "Авто (язык Windows)" : "Auto (Windows language)";
     public static string SyncBackdrop => IsRu ? "Фон панели задач (Mica / Acrylic)" : "Sync taskbar blur (Mica / Acrylic)";
+    public static string RestoreOnExit => IsRu ? "Восстанавливать обои Windows при выходе" : "Restore Windows wallpaper on exit";
     public static string ExplorerContextMenu => IsRu ? "Меню Проводника (Установить как HDR-обои)" : "Explorer menu (Set as HDR Wallpaper)";
     public static string ExplorerVerbLabel => IsRu ? "Установить как HDR-обои" : "Set as HDR Wallpaper";
     public static string Reattach => IsRu ? "Перепривязать обои" : "Reattach wallpaper";
@@ -73,8 +74,8 @@ internal static class Strings
     public static string FolderDialogTitle => IsRu ? "Выберите папку с HDR-обоями для слайд-шоу" : "Select folder with HDR wallpapers for slideshow";
     public static string NoImagesInFolder => IsRu ? "В выбранной папке не найдено поддерживаемых изображений." : "No supported image files found in the selected folder.";
     public static string DialogFilter => IsRu
-        ? "HDR-изображения (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.tif;*.tiff|Все файлы (*.*)|*.*"
-        : "HDR Images (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.tif;*.tiff|All Files (*.*)|*.*";
+        ? "HDR-изображения (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|Все файлы (*.*)|*.*"
+        : "HDR Images (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|All Files (*.*)|*.*";
 
     public static string LoadErrorPrefix => IsRu ? "Не удалось загрузить файл:" : "Failed to load image:";
     public static string FirstRunBalloon => IsRu

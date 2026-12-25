@@ -60,6 +60,7 @@ internal static class ColorMetadataParser
             return null;
 
         var descBuilder = new StringBuilder();
+        ColorPrimaries? xyzPrimaries = null;
 
         for (int i = 0; i < tagCount; i++)
         {
@@ -76,7 +77,8 @@ internal static class ColorMetadataParser
             {
                 byte cp = iccBytes[dataOff + 8];
                 byte tc = iccBytes[dataOff + 9];
-                return FromCicp(cp, tc, "ICC-cicp");
+                var cicp = FromCicp(cp, tc, "ICC-cicp");
+                if (cicp != null) return cicp;
             }
 
             // 2. Collect text ONLY from official description tags ('desc' / 'dmdd') to avoid false positives on binary LUT bytes
@@ -84,45 +86,85 @@ internal static class ColorMetadataParser
             {
                 ExtractIccTextTag(iccBytes.AsSpan((int)dataOff, (int)dataLen), descBuilder);
             }
+            // 3. Fallback: inspect D50-adapted Red primary ('rXYZ') for Display P3 / BT.2020 matrix profiles
+            else if (sig == 0x7258595A && dataLen >= 20) // 'rXYZ'
+            {
+                xyzPrimaries = DetectPrimariesFromRedXyz(iccBytes.AsSpan((int)dataOff, (int)dataLen));
+            }
         }
-
-        if (descBuilder.Length == 0)
-            return null;
 
         string desc = descBuilder.ToString();
         bool hasPq = ContainsToken(desc, "PQ")
-                  || desc.Contains("2084", StringComparison.Ordinal)
-                  || desc.Contains("ST2084", StringComparison.OrdinalIgnoreCase);
+                  || ContainsToken(desc, "2084")
+                  || desc.Contains("ST2084", StringComparison.OrdinalIgnoreCase)
+                  || desc.Contains("ST.2084", StringComparison.OrdinalIgnoreCase);
         bool hasHlg = ContainsToken(desc, "HLG");
-        bool has2020 = desc.Contains("2020", StringComparison.Ordinal)
-                    || desc.Contains("2100", StringComparison.Ordinal);
+        bool has2020 = desc.Contains("BT.2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("BT2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("BT 2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec.2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec 2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec. 2020", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("BT.2100", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("BT2100", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("BT 2100", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec.2100", StringComparison.OrdinalIgnoreCase)
+                    || desc.Contains("Rec2100", StringComparison.OrdinalIgnoreCase);
         bool hasP3 = desc.Contains("Display P3", StringComparison.OrdinalIgnoreCase)
                   || desc.Contains("DCI-P3", StringComparison.OrdinalIgnoreCase)
                   || desc.Contains("P3-D65", StringComparison.OrdinalIgnoreCase)
                   || desc.Contains("P3 D65", StringComparison.OrdinalIgnoreCase)
                   || desc.Contains("Image P3", StringComparison.OrdinalIgnoreCase);
 
+        ColorPrimaries detectedPrimaries = has2020
+            ? ColorPrimaries.Bt2020
+            : (hasP3 ? ColorPrimaries.DisplayP3 : (xyzPrimaries ?? ColorPrimaries.Bt709));
+
         if (hasPq || hasHlg)
         {
             return new ImageColorInfo
             {
-                Primaries = has2020 ? ColorPrimaries.Bt2020 : (hasP3 ? ColorPrimaries.DisplayP3 : ColorPrimaries.Bt709),
+                Primaries = detectedPrimaries,
                 Transfer = hasPq ? TransferFunction.PqSt2084 : TransferFunction.Hlg,
                 DetectedFromContainer = true,
                 SourceTag = "ICC-desc"
             };
         }
 
-        if (has2020 || hasP3)
+        if (has2020 || hasP3 || (xyzPrimaries.HasValue && xyzPrimaries.Value != ColorPrimaries.Bt709))
         {
             return new ImageColorInfo
             {
-                Primaries = has2020 ? ColorPrimaries.Bt2020 : ColorPrimaries.DisplayP3,
+                Primaries = detectedPrimaries,
                 Transfer = TransferFunction.Srgb,
                 DetectedFromContainer = true,
-                SourceTag = "ICC-gamut"
+                SourceTag = (has2020 || hasP3) ? "ICC-gamut" : "ICC-rXYZ"
             };
         }
+
+        return null;
+    }
+
+    private static ColorPrimaries? DetectPrimariesFromRedXyz(ReadOnlySpan<byte> tag)
+    {
+        if (tag.Length < 20) return null;
+        uint typeSig = BinaryPrimitives.ReadUInt32BigEndian(tag[..4]);
+        if (typeSig != 0x58595A20) return null; // 'XYZ '
+
+        // s15Fixed16Number D50-adapted red primary X and Y
+        double rx = BinaryPrimitives.ReadInt32BigEndian(tag.Slice(8, 4)) / 65536.0;
+        double ry = BinaryPrimitives.ReadInt32BigEndian(tag.Slice(12, 4)) / 65536.0;
+
+        // BT.2020 D50 red: X ~ 0.6735, Y ~ 0.2790
+        if (rx > 0.63 && rx < 0.72 && ry > 0.24 && ry < 0.32)
+            return ColorPrimaries.Bt2020;
+        // Display P3 D50 red: X ~ 0.5151, Y ~ 0.2412
+        if (rx > 0.49 && rx < 0.55 && ry > 0.21 && ry < 0.27)
+            return ColorPrimaries.DisplayP3;
+        // sRGB / BT.709 D50 red: X ~ 0.4361, Y ~ 0.2225
+        if (rx > 0.40 && rx < 0.47 && ry > 0.19 && ry < 0.25)
+            return ColorPrimaries.Bt709;
 
         return null;
     }
@@ -450,8 +492,12 @@ internal static class ColorMetadataParser
         return true;
     }
 
-    private static ImageColorInfo FromCicp(int primaries, int transfer, string sourceTag)
+    private static ImageColorInfo? FromCicp(int primaries, int transfer, string sourceTag)
     {
+        // CICP value 2 = Unspecified; if both are unspecified, fall back to other tags/heuristics
+        if (primaries == 2 && transfer == 2)
+            return null;
+
         var cp = primaries switch
         {
             9 => ColorPrimaries.Bt2020,

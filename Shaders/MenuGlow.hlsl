@@ -1,8 +1,8 @@
 cbuffer GlowParams : register(b0) {
-    float hdrScRgbBoost; // e.g. sdrWhiteScRgb * 1.45 (brighter than SDR white in linear scRGB)
+    float hdrScRgbBoost; // e.g. sdrWhiteScRgb * 1.42 (brighter than SDR white in linear scRGB)
     float isGloamTheme;  // 0 = RGB HDR rainbow, 1 = Gloam crimson-amber
     float sdrWhiteScRgb;
-    float gammaComp;
+    float gammaComp;     // 0=Off, 2.2=Gloam Gamma22 inverse, 2.4=Gloam Gamma24 inverse
 };
 
 struct VSOut {
@@ -22,6 +22,29 @@ float3 SrgbToLinear(float3 s) {
     float3 lo = s / 12.92;
     float3 hi = pow(max((s + 0.055) / 1.055, 0.0), 2.4);
     return lerp(hi, lo, step(s, 0.04045));
+}
+
+float SrgbToLinearScalar(float s) {
+    return (s <= 0.04045) ? (s / 12.92) : pow(max((s + 0.055) / 1.055, 0.0), 2.4);
+}
+
+static const float3x3 BT709_TO_BT2020 = float3x3(
+     0.6274039,  0.3292830,  0.0433131,
+     0.0690973,  0.9195404,  0.0113623,
+     0.0163914,  0.0880133,  0.8955953
+);
+
+static const float3x3 BT2020_TO_BT709 = float3x3(
+     1.6604910, -0.5876411, -0.0728499,
+    -0.1245505,  1.1328999, -0.0083494,
+    -0.0181508, -0.1005789,  1.1187297
+);
+
+float InverseGloamChannel(float v, float sdrW, float g) {
+    if (v <= 0.0 || v >= sdrW) return v;
+    float y = max(v / sdrW, 0.0);
+    float x = SrgbToLinearScalar(pow(y, 1.0 / g));
+    return x * sdrW;
 }
 
 float3 SampleRainbow(float x) {
@@ -58,5 +81,14 @@ float4 PSMain(VSOut i) : SV_Target {
     // Subtle vertical bright core across the 3-4px strip
     float vProfile = lerp(0.88, 1.08, 1.0 - abs(i.uv.y * 2.0 - 1.0));
     float3 lin = SrgbToLinear(srgb) * hdrScRgbBoost * vProfile;
+
+    if (gammaComp > 1.0 && sdrWhiteScRgb > 0.01) {
+        float3 c2020 = mul(BT709_TO_BT2020, lin);
+        c2020.r = InverseGloamChannel(c2020.r, sdrWhiteScRgb, gammaComp);
+        c2020.g = InverseGloamChannel(c2020.g, sdrWhiteScRgb, gammaComp);
+        c2020.b = InverseGloamChannel(c2020.b, sdrWhiteScRgb, gammaComp);
+        lin = mul(BT2020_TO_BT709, c2020);
+    }
+
     return float4(lin, 1.0);
 }

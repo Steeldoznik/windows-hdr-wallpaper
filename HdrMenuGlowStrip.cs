@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Vortice.Direct3D;
@@ -50,11 +49,13 @@ internal sealed class HdrMenuGlowHost : IDisposable
     }
 
     private const string GlowClassName = "HdrJxrWallpaperMenuGlowClass";
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
     private readonly Func<ID3D11Device?> _getDevice;
     private readonly Func<ID3D11DeviceContext?> _getContext;
     private readonly Func<IDXGIFactory4?> _getFactory;
     private readonly Func<IDCompositionDevice?> _getDcomp;
-    private readonly Func<IntPtr, (bool isHdr, float sdrWhiteScRgb)> _queryMonitorForHwnd;
+    private readonly Func<IntPtr, (bool isHdr, float sdrWhiteScRgb, float gammaComp)> _queryMonitorForHwnd;
     private readonly Action _onTrimRequested;
 
     private readonly WndProcDelegate _wndProc;
@@ -69,7 +70,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
         Func<ID3D11DeviceContext?> getContext,
         Func<IDXGIFactory4?> getFactory,
         Func<IDCompositionDevice?> getDcomp,
-        Func<IntPtr, (bool isHdr, float sdrWhiteScRgb)> queryMonitorForHwnd,
+        Func<IntPtr, (bool isHdr, float sdrWhiteScRgb, float gammaComp)> queryMonitorForHwnd,
         Action onTrimRequested)
     {
         _getDevice = getDevice;
@@ -92,49 +93,78 @@ internal sealed class HdrMenuGlowHost : IDisposable
 
     public void AttachToDropDown(ToolStripDropDown dropDown, bool isGloamTheme = false)
     {
+        IntPtr lastHwnd = IntPtr.Zero;
+
+        void Cleanup()
+        {
+            if (lastHwnd != IntPtr.Zero)
+            {
+                Remove(lastHwnd);
+                lastHwnd = IntPtr.Zero;
+            }
+            else if (dropDown.IsHandleCreated)
+            {
+                Remove(dropDown.Handle);
+            }
+        }
+
         dropDown.Opened += (_, _) =>
         {
             if (dropDown.IsDisposed || !dropDown.IsHandleCreated) return;
+            lastHwnd = dropDown.Handle;
             int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
-            ShowOrUpdate(dropDown.Handle, dropDown.Width, barH, isGloamTheme);
+            ShowOrUpdate(lastHwnd, dropDown.Width, barH, isGloamTheme);
         };
         dropDown.SizeChanged += (_, _) =>
         {
             if (dropDown.Visible && !dropDown.IsDisposed && dropDown.IsHandleCreated)
             {
+                lastHwnd = dropDown.Handle;
                 int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
-                ShowOrUpdate(dropDown.Handle, dropDown.Width, barH, isGloamTheme);
+                ShowOrUpdate(lastHwnd, dropDown.Width, barH, isGloamTheme);
             }
         };
-        dropDown.Closed += (_, _) =>
-        {
-            if (dropDown.IsHandleCreated)
-                Remove(dropDown.Handle);
-        };
-        dropDown.Disposed += (_, _) =>
-        {
-            if (dropDown.IsHandleCreated)
-                Remove(dropDown.Handle);
-        };
+        dropDown.Closed += (_, _) => Cleanup();
+        dropDown.HandleDestroyed += (_, _) => Cleanup();
+        dropDown.Disposed += (_, _) => Cleanup();
     }
 
     public void AttachToForm(Form form, bool isGloamTheme = false)
     {
-        void Refresh()
+        IntPtr lastHwnd = IntPtr.Zero;
+        IntPtr lastHmon = IntPtr.Zero;
+
+        void Refresh(bool force)
         {
             if (form.IsDisposed || !form.IsHandleCreated || !form.Visible) return;
+            IntPtr hwnd = form.Handle;
+            IntPtr hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            // Avoid hitting DisplayConfig/DXGI on every pixel of window dragging within the same monitor
+            if (!force && hwnd == lastHwnd && hmon == lastHmon)
+                return;
+
+            lastHwnd = hwnd;
+            lastHmon = hmon;
             int barH = Math.Max(3, (int)MathF.Round(3.0f * (form.DeviceDpi / 96.0f)));
-            ShowOrUpdate(form.Handle, form.ClientSize.Width, barH, isGloamTheme);
+            ShowOrUpdate(hwnd, form.ClientSize.Width, barH, isGloamTheme);
         }
 
-        form.Shown += (_, _) => Refresh();
-        form.SizeChanged += (_, _) => Refresh();
-        form.LocationChanged += (_, _) => Refresh();
-        form.FormClosed += (_, _) =>
+        void Cleanup()
         {
-            if (form.IsHandleCreated)
-                Remove(form.Handle);
-        };
+            if (lastHwnd != IntPtr.Zero)
+            {
+                Remove(lastHwnd);
+                lastHwnd = IntPtr.Zero;
+                lastHmon = IntPtr.Zero;
+            }
+        }
+
+        form.Shown += (_, _) => Refresh(force: true);
+        form.SizeChanged += (_, _) => Refresh(force: true);
+        form.DpiChanged += (_, _) => Refresh(force: true);
+        form.LocationChanged += (_, _) => Refresh(force: false);
+        form.FormClosed += (_, _) => Cleanup();
+        form.HandleDestroyed += (_, _) => Cleanup();
     }
 
     public void DisposeCachedShaders()
@@ -168,7 +198,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
     {
         if (parentHwnd == IntPtr.Zero || width < 8 || height < 2) return;
 
-        var (isHdr, sdrWhiteScRgb) = _queryMonitorForHwnd(parentHwnd);
+        var (isHdr, sdrWhiteScRgb, gammaComp) = _queryMonitorForHwnd(parentHwnd);
         if (!isHdr)
         {
             // On SDR monitors, let the crisp GDI+ top bar handle rendering with zero overhead
@@ -183,6 +213,12 @@ internal sealed class HdrMenuGlowHost : IDisposable
         if (device == null || ctx == null || factory == null || dcomp == null || device.DeviceRemovedReason.Failure)
             return;
 
+        IntPtr childHwnd = IntPtr.Zero;
+        IDXGISwapChain3? sc3 = null;
+        IDCompositionTarget? target = null;
+        IDCompositionVisual? visual = null;
+        ID3D11RenderTargetView? rtv = null;
+
         try
         {
             EnsureShaders(device);
@@ -192,7 +228,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
                 if (existing.Width == width && existing.Height == height && IsWindow(existing.Hwnd))
                 {
                     SetWindowPos(existing.Hwnd, IntPtr.Zero, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    RenderGlow(ctx, dcomp, existing, sdrWhiteScRgb, isGloamTheme);
+                    RenderGlow(ctx, dcomp, existing, sdrWhiteScRgb, gammaComp, isGloamTheme);
                     return;
                 }
                 existing.Dispose();
@@ -200,7 +236,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             }
 
             uint exStyle = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
-            IntPtr childHwnd = CreateWindowEx(
+            childHwnd = CreateWindowEx(
                 exStyle,
                 GlowClassName,
                 "",
@@ -224,21 +260,21 @@ internal sealed class HdrMenuGlowHost : IDisposable
                 BufferCount = 2,
                 Scaling = Scaling.Stretch,
                 SwapEffect = SwapEffect.FlipSequential,
-                AlphaMode = AlphaMode.Premultiplied,
+                AlphaMode = AlphaMode.Ignore,
                 Flags = SwapChainFlags.None
             };
 
             using var sc1 = factory.CreateSwapChainForComposition(device, scDesc);
-            var sc3 = sc1.QueryInterface<IDXGISwapChain3>();
+            sc3 = sc1.QueryInterface<IDXGISwapChain3>();
             sc3.SetColorSpace1(ColorSpaceType.RgbFullG10NoneP709);
 
-            dcomp.CreateTargetForHwnd(childHwnd, true, out var target).CheckError();
-            dcomp.CreateVisual(out var visual).CheckError();
+            dcomp.CreateTargetForHwnd(childHwnd, true, out target).CheckError();
+            dcomp.CreateVisual(out visual).CheckError();
             visual.SetContent(sc3).CheckError();
             target.SetRoot(visual).CheckError();
 
             using var bb = sc3.GetBuffer<ID3D11Texture2D>(0);
-            var rtv = device.CreateRenderTargetView(bb);
+            rtv = device.CreateRenderTargetView(bb);
 
             var inst = new GlowInstance
             {
@@ -251,18 +287,45 @@ internal sealed class HdrMenuGlowHost : IDisposable
                 Height = height
             };
 
+            // Ownership transferred to inst
+            childHwnd = IntPtr.Zero;
+            sc3 = null;
+            target = null;
+            visual = null;
+            rtv = null;
+
             // Pin strictly to top Z-order at (0,0) inside the popup/form
-            SetWindowPos(childHwnd, IntPtr.Zero, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            RenderGlow(ctx, dcomp, inst, sdrWhiteScRgb, isGloamTheme);
-            _active[parentHwnd] = inst;
+            SetWindowPos(inst.Hwnd, IntPtr.Zero, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            try
+            {
+                RenderGlow(ctx, dcomp, inst, sdrWhiteScRgb, gammaComp, isGloamTheme);
+                _active[parentHwnd] = inst;
+            }
+            catch
+            {
+                inst.Dispose();
+                throw;
+            }
         }
         catch (Exception ex)
         {
+            rtv?.Dispose();
+            visual?.Dispose();
+            target?.Dispose();
+            sc3?.Dispose();
+            if (childHwnd != IntPtr.Zero)
+                DestroyWindow(childHwnd);
             Program.Log($"HDR menu glow warning: {ex.Message}");
         }
     }
 
-    private void RenderGlow(ID3D11DeviceContext ctx, IDCompositionDevice dcomp, GlowInstance inst, float sdrWhiteScRgb, bool isGloam)
+    private void RenderGlow(
+        ID3D11DeviceContext ctx,
+        IDCompositionDevice dcomp,
+        GlowInstance inst,
+        float sdrWhiteScRgb,
+        float gammaComp,
+        bool isGloam)
     {
         // Tasteful luminous HDR pop (~1.42x brighter than SDR white, safely capped around ~680 nits so it never blinds in the dark)
         float boost = Math.Clamp(sdrWhiteScRgb * 1.42f, 3.2f, 8.5f);
@@ -271,7 +334,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             HdrScRgbBoost = boost,
             IsGloamTheme = isGloam ? 1.0f : 0.0f,
             SdrWhiteScRgb = sdrWhiteScRgb,
-            GammaComp = 0f
+            GammaComp = gammaComp
         };
 
         var mapped = ctx.Map(_cb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
@@ -347,4 +410,5 @@ internal sealed class HdrMenuGlowHost : IDisposable
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 }

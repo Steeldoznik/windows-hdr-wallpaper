@@ -20,8 +20,7 @@ internal readonly record struct BackdropSyncItem(
     LoadedHdrImage Image,
     float Exposure,
     float PeakNitsCap,
-    string ScaleMode,
-    string OutputPngPath);
+    string ScaleMode);
 
 internal static class SdrBackdropSync
 {
@@ -37,7 +36,7 @@ internal static class SdrBackdropSync
         public float GmWeight;
         public float GmBaseIsHdr;
         public float PeakNitsCap;
-        public float Pad0;
+        public float SrcMaxNits;
         public Vector4 GmMin;
         public Vector4 GmMax;
         public Vector4 GmGamma;
@@ -81,6 +80,11 @@ internal static class SdrBackdropSync
 
     private static string BackupFilePath => Path.Combine(Program.GetAppDataDir(), "backdrop_backup.json");
 
+    public static void CancelPendingSync()
+    {
+        Interlocked.Increment(ref _syncGeneration);
+    }
+
     public static void DisposeCache()
     {
         _cachedCb?.Dispose(); _cachedCb = null;
@@ -117,15 +121,22 @@ internal static class SdrBackdropSync
         int gen = Interlocked.Increment(ref _syncGeneration);
         EnsureShaders(device);
 
+        string appDir = Program.GetAppDataDir();
         var captured = new List<CapturedBackdrop>(items.Count);
         try
         {
-            foreach (var item in items)
+            for (int idx = 0; idx < items.Count; idx++)
             {
+                var item = items[idx];
                 var mon = item.Monitor;
                 var img = item.Image;
-                int outW = Math.Min(mon.Bounds.Width, 1920);
-                int outH = Math.Max(1, (int)Math.Round(outW * (double)mon.Bounds.Height / Math.Max(1, mon.Bounds.Width)));
+
+                // Cap both width and height at 1920px (handles tall portrait monitors safely)
+                int srcW = Math.Max(1, mon.Bounds.Width);
+                int srcH = Math.Max(1, mon.Bounds.Height);
+                double scale = Math.Min(1.0, 1920.0 / Math.Max(srcW, srcH));
+                int outW = Math.Max(1, (int)Math.Round(srcW * scale));
+                int outH = Math.Max(1, (int)Math.Round(srcH * scale));
 
                 ComputeUvTransform(img.Width, img.Height, outW, outH, item.ScaleMode,
                     out float uvScaleX, out float uvScaleY, out float uvOffsetX, out float uvOffsetY);
@@ -158,6 +169,7 @@ internal static class SdrBackdropSync
                 Vector4 gmMin = Vector4.Zero, gmMax = Vector4.One, gmGamma = Vector4.One;
                 Vector4 gmOffSdr = new(1f / 64f), gmOffHdr = new(1f / 64f);
                 float gmBaseIsHdr = 0f;
+                float gmWeight = 1.0f;
                 if (img.Transfer == TransferFunction.UltraHdrGainMap && img.GainMapParams != null)
                 {
                     var g = img.GainMapParams;
@@ -167,8 +179,11 @@ internal static class SdrBackdropSync
                     gmOffSdr = new Vector4(g.OffsetSdr, 0f);
                     gmOffHdr = new Vector4(g.OffsetHdr, 0f);
                     gmBaseIsHdr = g.BaseRenditionIsHdr ? 1f : 0f;
+                    // For standard SDR-base Ultra HDR, use the authored SDR base directly instead of round-tripping through HDR+BT.2390
+                    gmWeight = g.BaseRenditionIsHdr ? 1.0f : 0.0f;
                 }
 
+                float srcMaxNits = img.EstimatedPeakNits > 250f ? img.EstimatedPeakNits : 1200f;
                 var tp = new ToneMapParams
                 {
                     UvScaleX = uvScaleX,
@@ -179,9 +194,10 @@ internal static class SdrBackdropSync
                     TransferMode = (float)(int)img.Transfer,
                     PrimariesMode = (float)(int)img.Primaries,
                     UltraHdrBaseScRgb = 203.0f / 80.0f,
-                    GmWeight = 1.0f,
+                    GmWeight = gmWeight,
                     GmBaseIsHdr = gmBaseIsHdr,
                     PeakNitsCap = item.PeakNitsCap,
+                    SrcMaxNits = srcMaxNits,
                     GmMin = gmMin,
                     GmMax = gmMax,
                     GmGamma = gmGamma,
@@ -205,6 +221,8 @@ internal static class SdrBackdropSync
                 ctx.PSSetShaderResource(1, img.GainMapSrv ?? img.MainSrv);
                 ctx.PSSetSampler(0, sampler);
                 ctx.Draw(3, 0);
+                ctx.PSSetShaderResource(0, (ID3D11ShaderResourceView)null!);
+                ctx.PSSetShaderResource(1, (ID3D11ShaderResourceView)null!);
                 ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
 
                 ctx.CopyResource(staging, rtTex);
@@ -233,10 +251,12 @@ internal static class SdrBackdropSync
                     ctx.Unmap(staging, 0);
                 }
 
+                // Generation-unique filename prevents concurrent pool threads from ever clobbering the same PNG
+                string uniquePngPath = Path.Combine(appDir, $"backdrop_sdr_{idx}_g{gen}.png");
                 captured.Add(new CapturedBackdrop
                 {
                     MonitorRect = mon.Bounds,
-                    OutputPngPath = item.OutputPngPath,
+                    OutputPngPath = uniquePngPath,
                     OutW = outW,
                     OutH = outH,
                     RowBytes = rowBytes,
@@ -253,6 +273,7 @@ internal static class SdrBackdropSync
 
         Task.Run(() =>
         {
+            var createdPaths = new List<string>(captured.Count);
             try
             {
                 if (Volatile.Read(ref _syncGeneration) != gen) return;
@@ -262,19 +283,30 @@ internal static class SdrBackdropSync
                 {
                     if (Volatile.Read(ref _syncGeneration) != gen) return;
                     SaveNativePixelsToPng(c.NativePixels, c.OutW, c.OutH, c.RowBytes, c.OutputPngPath);
+                    createdPaths.Add(c.OutputPngPath);
                     applyList.Add((c.MonitorRect, c.OutputPngPath));
                 }
 
-                if (Volatile.Read(ref _syncGeneration) != gen) return;
+                if (Volatile.Read(ref _syncGeneration) != gen)
+                {
+                    DeleteFilesQuietly(createdPaths);
+                    return;
+                }
 
                 invokeOnUiThread(() =>
                 {
-                    if (Volatile.Read(ref _syncGeneration) != gen) return;
+                    if (Volatile.Read(ref _syncGeneration) != gen)
+                    {
+                        DeleteFilesQuietly(createdPaths);
+                        return;
+                    }
                     ApplyBackdropsOnSta(applyList);
+                    CleanupStaleBackdropFiles(createdPaths);
                 });
             }
             catch (Exception ex)
             {
+                DeleteFilesQuietly(createdPaths);
                 Program.Log($"SDR backdrop encode warning: {ex.Message}");
             }
             finally
@@ -283,6 +315,32 @@ internal static class SdrBackdropSync
                     NativeMemory.Free((void*)c.NativePixels);
             }
         });
+    }
+
+    private static void DeleteFilesQuietly(IEnumerable<string> paths)
+    {
+        foreach (var p in paths)
+        {
+            try { if (File.Exists(p)) File.Delete(p); }
+            catch { }
+        }
+    }
+
+    private static void CleanupStaleBackdropFiles(IEnumerable<string> keepPaths)
+    {
+        try
+        {
+            var keep = new HashSet<string>(keepPaths, StringComparer.OrdinalIgnoreCase);
+            foreach (var f in Directory.EnumerateFiles(Program.GetAppDataDir(), "backdrop_sdr_*.png"))
+            {
+                if (!keep.Contains(f))
+                {
+                    try { File.Delete(f); }
+                    catch { }
+                }
+            }
+        }
+        catch { }
     }
 
     private static unsafe void SaveNativePixelsToPng(IntPtr nativePixels, int outW, int outH, int rowBytes, string outputPngPath)
@@ -370,7 +428,7 @@ internal static class SdrBackdropSync
     }
 
     // Automatically restores original Windows wallpaper on any monitor that was previously synced
-    // by HdrJxrWallpaper but is no longer an active target monitor (e.g. user disabled Lenovo / switched to solo TV).
+    // by HdrJxrWallpaper but is no longer an active target monitor.
     public static void RestoreInactiveMonitors(HashSet<Rectangle> activeTargetRects)
     {
         var backup = LoadBackupMap();
@@ -430,6 +488,9 @@ internal static class SdrBackdropSync
 
     public static void RestoreOriginalBackdrops()
     {
+        // Invalidate any in-flight background encode so it cannot overwrite the restored wallpaper
+        CancelPendingSync();
+
         var backup = LoadBackupMap();
         if (backup.Count == 0) return;
 

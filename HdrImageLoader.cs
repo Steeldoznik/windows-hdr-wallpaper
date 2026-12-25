@@ -24,6 +24,7 @@ internal sealed class UltraHdrParams
     public float HdrCapacityMin = 0.0f;
     public float HdrCapacityMax = 1.0f;
     public bool BaseRenditionIsHdr = false;
+    public bool UseBaseColourSpace = true;
     public string MetaSource = "XMP";
 }
 
@@ -53,7 +54,25 @@ internal sealed class LoadedHdrImage : IDisposable
 
 internal static class HdrImageLoader
 {
+    private const int MaxTextureDim = 16384; // D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+    private const long MaxUltraHdrFileBytes = 128L * 1024 * 1024;
     private static readonly byte[] Iso21496Signature = Encoding.ASCII.GetBytes("urn:iso:std:iso:ts:21496:-1\0");
+
+    private static void ValidateDimensions(int w, int h, int bytesPerPixel, out uint stride, out nuint byteCount)
+    {
+        if (w <= 0 || h <= 0 || w > MaxTextureDim || h > MaxTextureDim)
+            throw new InvalidDataException($"Image dimensions {w}x{h} exceed supported D3D11 bounds (1..{MaxTextureDim}).");
+
+        checked
+        {
+            ulong s = (ulong)w * (ulong)bytesPerPixel;
+            ulong total = s * (ulong)h;
+            if (s > uint.MaxValue || total > uint.MaxValue)
+                throw new InvalidDataException($"Image buffer size ({w}x{h}, {bytesPerPixel} Bpp) exceeds safe limits.");
+            stride = (uint)s;
+            byteCount = (nuint)total;
+        }
+    }
 
     public static LoadedHdrImage Load(ID3D11Device device, ID3D11DeviceContext ctx, string path)
     {
@@ -98,9 +117,9 @@ internal static class HdrImageLoader
             {
                 try
                 {
-                    object? val = reader.GetMetadataByName(q);
-                    if (val == null) continue;
-                    int orient = Convert.ToInt32(val, CultureInfo.InvariantCulture);
+                    var v = reader.GetMetadataByName(q);
+                    if (v.Value == null) continue;
+                    int orient = Convert.ToInt32(v.Value, CultureInfo.InvariantCulture);
                     return orient switch
                     {
                         2 => BitmapTransformOptions.FlipHorizontal,
@@ -120,19 +139,44 @@ internal static class HdrImageLoader
         return BitmapTransformOptions.Rotate0;
     }
 
+    // Direct COM vtable call to IWICBitmapFrameDecode::GetColorContexts (slot 9).
+    // Works around Vortice.WIC 3.6.2's [Out] array marshalling bug that nulls pre-allocated IWICColorContext elements.
+    private static unsafe int CallGetColorContexts(IWICBitmapFrameDecode frame, uint count, IWICColorContext[]? contexts, out uint actualCount)
+    {
+        IntPtr pUnk = frame.NativePointer;
+        IntPtr* vtbl = *(IntPtr**)pUnk;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, uint*, int>)vtbl[9];
+        uint act = 0;
+        int hr;
+        if (contexts == null || count == 0)
+        {
+            hr = fn(pUnk, 0, null, &act);
+        }
+        else
+        {
+            IntPtr* ptrs = stackalloc IntPtr[(int)count];
+            for (int i = 0; i < count; i++)
+                ptrs[i] = contexts[i].NativePointer;
+            hr = fn(pUnk, count, ptrs, &act);
+        }
+        actualCount = act;
+        return hr;
+    }
+
     private static unsafe ImageColorInfo? ReadWicIccColorInfo(IWICImagingFactory wic, IWICBitmapFrameDecode frame)
     {
         try
         {
-            frame.GetColorContexts(0, null!, out uint ctxCount);
-            if (ctxCount == 0 || ctxCount > 16) return null;
+            if (CallGetColorContexts(frame, 0, null, out uint ctxCount) != 0 || ctxCount == 0 || ctxCount > 16)
+                return null;
 
             var contexts = new IWICColorContext[ctxCount];
             for (int i = 0; i < ctxCount; i++)
                 contexts[i] = wic.CreateColorContext();
             try
             {
-                frame.GetColorContexts(ctxCount, contexts, out uint actualCount);
+                if (CallGetColorContexts(frame, ctxCount, contexts, out uint actualCount) != 0)
+                    return null;
                 for (int i = 0; i < actualCount; i++)
                 {
                     if (contexts[i].Type == ColorContextType.Profile)
@@ -191,6 +235,24 @@ internal static class HdrImageLoader
                     ? TransferFunction.LinearScRgb
                     : colorInfo.Transfer;
                 tag = colorInfo.SourceTag;
+
+                // Windows Microsoft.HEIFImageExtension silently tone-maps 10-bit PQ HEIC to 8-bit sRGB Format32bppBGR.
+                // Feeding those already-expanded 8-bit SDR pixels into PqToScRgb causes a 10000-nit blowout.
+                string extLower = Path.GetExtension(path).ToLowerInvariant();
+                bool is8BitSdrWic = srcFmt == PixelFormat.Format32bppBGR
+                                 || srcFmt == PixelFormat.Format32bppBGRA
+                                 || srcFmt == PixelFormat.Format24bppBGR
+                                 || srcFmt == PixelFormat.Format24bppRGB
+                                 || srcFmt == PixelFormat.Format32bppRGBA;
+                if ((extLower == ".heic" || extLower == ".heif" || extLower == ".hif")
+                    && transfer == TransferFunction.PqSt2084
+                    && is8BitSdrWic)
+                {
+                    Program.Log($"Warning ({Path.GetFileName(path)}): Windows HEIF WIC codec decoded PQ HEIC to 8-bit SDR; falling back to sRGB to avoid 10000-nit blowout.");
+                    transfer = TransferFunction.Srgb;
+                    primaries = ColorPrimaries.Bt709;
+                    tag = "WIC-HEIF-8bit-SDR";
+                }
             }
             else if (isLinearFloat)
             {
@@ -205,22 +267,26 @@ internal static class HdrImageLoader
                 tag = "WIC-sRGB";
             }
 
-            // Apply EXIF Orientation if present (critical for smartphone HDR HEIC / AVIF / JPEG photos)
+            // Apply EXIF Orientation if present (critical for smartphone HDR HEIC / AVIF / JPEG photos).
+            // Cache frame into an in-memory IWICBitmap before 90/270 rotation so WIC does not O(N^2) re-decode compressed scanlines!
             var orient = ReadExifOrientationTransform(frame);
             IWICBitmapSource source = frame;
+            IWICBitmap? cachedForRotate = null;
             IWICBitmapFlipRotator? rotator = null;
             try
             {
                 if (orient != BitmapTransformOptions.Rotate0)
                 {
+                    cachedForRotate = wic.CreateBitmapFromSource(frame, BitmapCreateCacheOption.CacheOnLoad);
                     rotator = wic.CreateBitmapFlipRotator();
-                    rotator.Initialize(frame, orient);
+                    rotator.Initialize(cachedForRotate, orient);
                     source = rotator;
                 }
 
                 var size = source.Size;
                 int w = size.Width;
                 int h = size.Height;
+                ValidateDimensions(w, h, 8, out uint stride, out nuint byteCount);
 
                 bool useFp16 = (transfer == TransferFunction.LinearScRgb);
                 Guid targetWicFmt = useFp16 ? PixelFormat.Format64bppRGBAHalf : PixelFormat.Format64bppRGBA;
@@ -229,8 +295,6 @@ internal static class HdrImageLoader
                 using var converter = wic.CreateFormatConverter();
                 converter.Initialize(source, targetWicFmt);
 
-                uint stride = (uint)(w * 8);
-                nuint byteCount = (nuint)stride * (nuint)h;
                 void* nativeBuf = NativeMemory.Alloc(byteCount);
                 try
                 {
@@ -260,13 +324,67 @@ internal static class HdrImageLoader
             finally
             {
                 rotator?.Dispose();
+                cachedForRotate?.Dispose();
             }
         }
+    }
+
+    // Fast streaming pre-check (64 KB buffer, zero LOH allocation) so regular SDR JPEGs skip File.ReadAllBytes,
+    // while still catching non-standard Ultra HDR JPEGs whose hdrgm XMP or ISO 21496-1 APP2 exists only in the secondary JPEG.
+    private static bool JpegMightContainGainMap(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length < 64 || fi.Length > MaxUltraHdrFileBytes)
+                return false;
+
+            using var fs = File.OpenRead(path);
+            int b0 = fs.ReadByte(), b1 = fs.ReadByte();
+            if (b0 != 0xFF || b1 != 0xD8) return false;
+            fs.Position = 0;
+
+            ReadOnlySpan<byte> sigIso = Iso21496Signature;
+            ReadOnlySpan<byte> sigHdrgm = "hdrgm"u8;
+            ReadOnlySpan<byte> sigGainMap = "GainMapMax"u8;
+
+            const int chunkSize = 64 * 1024;
+            const int overlap = 48;
+            byte[] buf = new byte[chunkSize + overlap];
+            int carry = 0;
+
+            while (true)
+            {
+                int read = fs.Read(buf, carry, chunkSize);
+                if (read <= 0) break;
+                var span = buf.AsSpan(0, carry + read);
+
+                if (span.IndexOf(sigIso) >= 0
+                    || span.IndexOf(sigHdrgm) >= 0
+                    || span.IndexOf(sigGainMap) >= 0)
+                    return true;
+
+                if (span.Length > overlap)
+                {
+                    span.Slice(span.Length - overlap).CopyTo(buf);
+                    carry = overlap;
+                }
+                else
+                {
+                    carry = span.Length;
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     // Pure C# Google Ultra HDR + ISO 21496-1 (Android 14/15, iOS 18+, Lightroom/Photoshop) Gain Map JPEG decoder
     private static unsafe LoadedHdrImage? TryLoadUltraHdrJpeg(ID3D11Device device, ID3D11DeviceContext ctx, string path)
     {
+        if (!JpegMightContainGainMap(path))
+            return null;
+
         byte[] fileBytes = File.ReadAllBytes(path);
         if (fileBytes.Length < 4 || fileBytes[0] != 0xFF || fileBytes[1] != 0xD8)
             return null;
@@ -310,10 +428,28 @@ internal static class HdrImageLoader
         if (gm == null || gainStart <= 0 || gainLen <= 4)
             return null;
 
-        // 2. Decode primary SDR JPEG (extracting its real ICC primaries & EXIF orientation!) and secondary Gain Map JPEG
+        // 2. Decode primary SDR JPEG (extracting its real ICC primaries & EXIF orientation) and secondary Gain Map JPEG
         using var wic = new IWICImagingFactory();
-        var (w, h, baseTex, baseSrv, primaries, orient) = DecodeJpegMemoryToUnorm(wic, device, ctx, fileBytes, 0, gainStart, applyOrient: null);
-        var (_, _, gainTex, gainSrv, _, _) = DecodeJpegMemoryToUnorm(wic, device, ctx, fileBytes, gainStart, gainLen, applyOrient: orient);
+        var (w, h, baseTex, baseSrv, primaries, orient) = DecodeJpegMemoryToUnorm(
+            wic, device, ctx, fileBytes, 0, gainStart, applyOrient: null, targetAspect: null);
+        ID3D11Texture2D gainTex;
+        ID3D11ShaderResourceView gainSrv;
+        ColorPrimaries gainPrimaries;
+        try
+        {
+            (_, _, gainTex, gainSrv, gainPrimaries, _) = DecodeJpegMemoryToUnorm(
+                wic, device, ctx, fileBytes, gainStart, gainLen, applyOrient: orient, targetAspect: (float)w / Math.Max(1, h));
+        }
+        catch
+        {
+            baseSrv.Dispose();
+            baseTex.Dispose();
+            throw;
+        }
+
+        // ISO 21496-1: when use_base_colour_space == 0, prefer the alternate/gain map ICC gamut if explicitly specified
+        if (!gm.UseBaseColourSpace && gainPrimaries != ColorPrimaries.Bt709)
+            primaries = gainPrimaries;
 
         float maxStops = MathF.Max(gm.GainMapMax.X, MathF.Max(gm.GainMapMax.Y, gm.GainMapMax.Z));
         float estPeak = 203.0f * MathF.Pow(2.0f, Math.Clamp(maxStops, 0f, 6f));
@@ -499,6 +635,7 @@ internal static class HdrImageLoader
                         if (minVer != 0) return null;
                         byte flags = p[4];
                         bool multiChannel = (flags & 0x80) != 0;
+                        bool useBaseColourSpace = (flags & 0x40) != 0;
                         int chCount = multiChannel ? 3 : 1;
                         int expected = 5 + 16 + chCount * 40;
                         if (p.Length < expected) return null;
@@ -550,6 +687,7 @@ internal static class HdrImageLoader
                             HdrCapacityMin = MathF.Min(baseHeadroom, altHeadroom),
                             HdrCapacityMax = MathF.Max(baseHeadroom, altHeadroom),
                             BaseRenditionIsHdr = baseIsHdr,
+                            UseBaseColourSpace = useBaseColourSpace,
                             MetaSource = "ISO21496-1"
                         };
                     }
@@ -662,7 +800,8 @@ internal static class HdrImageLoader
             byte[] fullBytes,
             int offset,
             int length,
-            BitmapTransformOptions? applyOrient)
+            BitmapTransformOptions? applyOrient,
+            float? targetAspect)
     {
         byte[] slice = new byte[length];
         Buffer.BlockCopy(fullBytes, offset, slice, 0, length);
@@ -675,27 +814,57 @@ internal static class HdrImageLoader
         if (iccInfo != null)
             primaries = iccInfo.Primaries;
 
-        var orient = applyOrient ?? ReadExifOrientationTransform(frame);
+        var ownOrient = ReadExifOrientationTransform(frame);
+        BitmapTransformOptions orient;
+        if (applyOrient.HasValue)
+        {
+            if (ownOrient != BitmapTransformOptions.Rotate0)
+            {
+                // Gain map carries its own explicit EXIF orientation tag
+                orient = ownOrient;
+            }
+            else if (targetAspect.HasValue)
+            {
+                // If an editor already physically rotated the gain map (aspect matches target without 90/270 rotation), do not rotate again
+                var rawSz = frame.Size;
+                float rawAspect = (float)Math.Max(1, rawSz.Width) / Math.Max(1, rawSz.Height);
+                bool is90Or270 = (applyOrient.Value & (BitmapTransformOptions.Rotate90 | BitmapTransformOptions.Rotate270)) != 0;
+                if (is90Or270 && MathF.Abs(rawAspect - targetAspect.Value) < MathF.Abs((1f / rawAspect) - targetAspect.Value))
+                    orient = BitmapTransformOptions.Rotate0;
+                else
+                    orient = applyOrient.Value;
+            }
+            else
+            {
+                orient = applyOrient.Value;
+            }
+        }
+        else
+        {
+            orient = ownOrient;
+        }
+
         IWICBitmapSource source = frame;
+        IWICBitmap? cachedForRotate = null;
         IWICBitmapFlipRotator? rotator = null;
         try
         {
             if (orient != BitmapTransformOptions.Rotate0)
             {
+                cachedForRotate = wic.CreateBitmapFromSource(frame, BitmapCreateCacheOption.CacheOnLoad);
                 rotator = wic.CreateBitmapFlipRotator();
-                rotator.Initialize(frame, orient);
+                rotator.Initialize(cachedForRotate, orient);
                 source = rotator;
             }
 
             var size = source.Size;
             int w = size.Width;
             int h = size.Height;
+            ValidateDimensions(w, h, 4, out uint stride, out nuint byteCount);
 
             using var converter = wic.CreateFormatConverter();
             converter.Initialize(source, PixelFormat.Format32bppRGBA);
 
-            uint stride = (uint)(w * 4);
-            nuint byteCount = (nuint)stride * (nuint)h;
             void* buf = NativeMemory.Alloc(byteCount);
             try
             {
@@ -711,6 +880,7 @@ internal static class HdrImageLoader
         finally
         {
             rotator?.Dispose();
+            cachedForRotate?.Dispose();
         }
     }
 
@@ -722,12 +892,18 @@ internal static class HdrImageLoader
 
         string ReadAsciiLine()
         {
+            const int MaxHeaderLineLen = 4096;
             var sb = new StringBuilder();
             int b;
             while ((b = bs.ReadByte()) >= 0)
             {
                 if (b == '\n') break;
-                if (b != '\r') sb.Append((char)b);
+                if (b != '\r')
+                {
+                    if (sb.Length >= MaxHeaderLineLen)
+                        throw new InvalidDataException("Radiance HDR header line exceeds safe length.");
+                    sb.Append((char)b);
+                }
             }
             return sb.ToString();
         }
@@ -737,13 +913,16 @@ internal static class HdrImageLoader
             throw new InvalidDataException("Invalid Radiance HDR header");
 
         float headerExposure = 1.0f;
+        int headerLines = 0;
         while (bs.Position < bs.Length)
         {
+            if (++headerLines > 256)
+                throw new InvalidDataException("Radiance HDR header has too many lines.");
             string line = ReadAsciiLine();
             if (line.Length == 0) break;
             if (line.StartsWith("EXPOSURE=", StringComparison.OrdinalIgnoreCase))
             {
-                if (float.TryParse(line.Substring(9).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float e) && e > 0)
+                if (float.TryParse(line.Substring(9).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float e) && e > 0 && float.IsFinite(e))
                     headerExposure *= e;
             }
         }
@@ -754,12 +933,13 @@ internal static class HdrImageLoader
             throw new InvalidDataException($"Unsupported Radiance HDR resolution string: {resLine}");
 
         bool flipY = m.Groups[1].Value == "+";
-        int h = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+        if (!int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h))
+            throw new InvalidDataException("Invalid Radiance HDR height.");
         bool flipX = m.Groups[3].Value == "-";
-        int w = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
+        if (!int.TryParse(m.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w))
+            throw new InvalidDataException("Invalid Radiance HDR width.");
 
-        uint stride = (uint)(w * 8);
-        nuint byteCount = (nuint)stride * (nuint)h;
+        ValidateDimensions(w, h, 8, out uint stride, out nuint byteCount);
         void* nativeBuf = NativeMemory.Alloc(byteCount);
         try
         {
@@ -783,6 +963,7 @@ internal static class HdrImageLoader
                         {
                             int code = bs.ReadByte();
                             if (code < 0) throw new EndOfStreamException();
+                            if (code == 0) throw new InvalidDataException("Corrupt Radiance HDR RLE packet (length 0).");
                             if (code > 128)
                             {
                                 int count = code - 128;
@@ -816,7 +997,11 @@ internal static class HdrImageLoader
                         if (e < 0) throw new EndOfStreamException();
                         if (r == 1 && g == 1 && b == 1)
                         {
+                            if (rshift >= 24)
+                                throw new InvalidDataException("Corrupt Radiance HDR legacy RLE shift overflow.");
                             int repeat = e << rshift;
+                            if (repeat == 0 && e == 0)
+                                throw new InvalidDataException("Corrupt Radiance HDR legacy RLE zero repeat.");
                             rshift += 8;
                             int prev = (x - 1) * 4;
                             for (int k = 0; k < repeat && x < w; k++, x++)
@@ -853,9 +1038,9 @@ internal static class HdrImageLoader
                     if (e != 0)
                     {
                         float f = MathF.ScaleB(1.0f, e - 128 - 8) * invExp;
-                        rf = (r + 0.5f) * f;
-                        gf = (g + 0.5f) * f;
-                        bf = (b + 0.5f) * f;
+                        rf = Math.Clamp((r + 0.5f) * f, 0f, 65504f);
+                        gf = Math.Clamp((g + 0.5f) * f, 0f, 65504f);
+                        bf = Math.Clamp((b + 0.5f) * f, 0f, 65504f);
                     }
                     row[dstX * 4]     = BitConverter.HalfToUInt16Bits((Half)rf);
                     row[dstX * 4 + 1] = BitConverter.HalfToUInt16Bits((Half)gf);
@@ -999,10 +1184,26 @@ internal static class HdrImageLoader
                 MiscFlags = ResourceOptionFlags.GenerateMips
             };
             var tex = device.CreateTexture2D(desc);
-            ctx.UpdateSubresource(tex, 0, null, ptr, stride, 0);
-            var srv = device.CreateShaderResourceView(tex);
-            ctx.GenerateMips(srv);
-            return (tex, srv);
+            try
+            {
+                ctx.UpdateSubresource(tex, 0, null, ptr, stride, 0);
+                var srv = device.CreateShaderResourceView(tex);
+                try
+                {
+                    ctx.GenerateMips(srv);
+                    return (tex, srv);
+                }
+                catch
+                {
+                    srv.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                tex.Dispose();
+                throw;
+            }
         }
         else
         {
@@ -1019,8 +1220,16 @@ internal static class HdrImageLoader
             };
             var init = new SubresourceData(ptr, stride, 0);
             var tex = device.CreateTexture2D(desc, new[] { init });
-            var srv = device.CreateShaderResourceView(tex);
-            return (tex, srv);
+            try
+            {
+                var srv = device.CreateShaderResourceView(tex);
+                return (tex, srv);
+            }
+            catch
+            {
+                tex.Dispose();
+                throw;
+            }
         }
     }
 }

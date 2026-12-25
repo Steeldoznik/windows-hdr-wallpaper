@@ -62,14 +62,21 @@ internal sealed class MonitorsForm : Form
     private readonly DarkToggleSwitch _allHdrToggle;
     private readonly Label _allHdrLabel;
     private readonly FlowLayoutPanel _cardsPanel;
-    private readonly List<ContextMenuStrip> _ownedPopups = new();
+    private readonly List<Font> _cardFonts = new();
+    private ContextMenuStrip? _activePopup;
+    private Font? _titleOwnedFont;
+    private Font? _allHdrOwnedFont;
     private bool _rebuilding;
     private int _builtForDpi;
 
     private float DpiScale => Math.Max(1.0f, DeviceDpi / 96.0f);
     private int S(float px) => (int)MathF.Round(px * DpiScale);
-    private Font PxFont(float px96, FontStyle style = FontStyle.Regular, string family = "Segoe UI")
-        => new Font(family, Math.Max(9f, px96 * DpiScale), style, GraphicsUnit.Pixel);
+    private Font TrackCardFont(float px96, FontStyle style = FontStyle.Regular, string family = "Segoe UI")
+    {
+        var f = new Font(family, Math.Max(9f, px96 * DpiScale), style, GraphicsUnit.Pixel);
+        _cardFonts.Add(f);
+        return f;
+    }
 
     protected override CreateParams CreateParams
     {
@@ -246,7 +253,7 @@ internal sealed class MonitorsForm : Form
     private void ApplyChromeDpiLayout()
     {
         _headerPanel.Height = S(44);
-        ReplaceFont(_titleLabel, PxFont(13.5f, FontStyle.Regular, "Segoe UI Semibold"));
+        ReplaceOwnedFont(_titleLabel, ref _titleOwnedFont, new Font("Segoe UI Semibold", Math.Max(9f, 13.5f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
         _titleLabel.Location = new Point(S(40), S(14));
         _closeBtn.Size = new Size(S(32), S(28));
         _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
@@ -254,15 +261,16 @@ internal sealed class MonitorsForm : Form
         _allHdrBar.Height = S(42);
         _allHdrToggle.Location = new Point(S(16), S(11));
         _allHdrToggle.Size = new Size(S(38), S(20));
-        ReplaceFont(_allHdrLabel, PxFont(13f));
+        ReplaceOwnedFont(_allHdrLabel, ref _allHdrOwnedFont, new Font("Segoe UI", Math.Max(9f, 13f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
         _allHdrLabel.Location = new Point(S(62), S(11));
 
         _cardsPanel.Padding = new Padding(S(14), S(2), S(14), S(12));
     }
 
-    private static void ReplaceFont(Control c, Font newFont)
+    private static void ReplaceOwnedFont(Control c, ref Font? ownedSlot, Font newFont)
     {
-        var old = c.Font;
+        var old = ownedSlot;
+        ownedSlot = newFont;
         c.Font = newFont;
         old?.Dispose();
     }
@@ -298,8 +306,14 @@ internal sealed class MonitorsForm : Form
 
     private void DisposeOwnedPopups()
     {
-        foreach (var p in _ownedPopups) p.Dispose();
-        _ownedPopups.Clear();
+        _activePopup?.Dispose();
+        _activePopup = null;
+    }
+
+    private void DisposeCardFonts()
+    {
+        foreach (var f in _cardFonts) f.Dispose();
+        _cardFonts.Clear();
     }
 
     public void RebuildCards()
@@ -327,6 +341,17 @@ internal sealed class MonitorsForm : Form
                 _cardsPanel.Controls.RemoveAt(0);
                 c.Dispose();
             }
+            DisposeCardFonts();
+
+            // Shared DPI-scaled fonts for all cards (disposed together on next rebuild or form close)
+            var fName = TrackCardFont(13.5f, FontStyle.Regular, "Segoe UI Semibold");
+            var fWp = TrackCardFont(12.2f);
+            var fMeta = TrackCardFont(12f);
+            var fBtnPrimary = TrackCardFont(12f, FontStyle.Bold);
+            var fBtnNormal = TrackCardFont(12f, FontStyle.Regular);
+            var fPill = TrackCardFont(11.8f);
+            var fBadgeHdr = TrackCardFont(11.2f, FontStyle.Bold);
+            var fBadgeSdr = TrackCardFont(11.2f, FontStyle.Regular);
 
             int formW = S(524);
             int cardW = formW - S(28);
@@ -382,7 +407,7 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = title,
                     AutoSize = true,
-                    Font = PxFont(13.5f, FontStyle.Regular, "Segoe UI Semibold"),
+                    Font = fName,
                     ForeColor = isActive ? TextColor : MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
                     Location = new Point(S(58), S(13)),
@@ -394,7 +419,7 @@ internal sealed class MonitorsForm : Form
                 string badgeText = mon.HdrEnabled
                     ? $"{mon.Bounds.Width}x{mon.Bounds.Height}  ·  {mon.BitsPerChannel}-bit HDR  ·  {mon.SdrWhiteScRgb * 80f:F0} {Strings.NitsUnit}"
                     : $"{mon.Bounds.Width}x{mon.Bounds.Height}  ·  SDR";
-                var badge = new BadgePillLabel(badgeText, mon.HdrEnabled, DpiScale);
+                var badge = new BadgePillLabel(badgeText, mon.HdrEnabled, DpiScale, mon.HdrEnabled ? fBadgeHdr : fBadgeSdr);
                 badge.Location = new Point(cardW - badge.Width - S(14), S(12));
                 card.Controls.Add(badge);
 
@@ -409,7 +434,7 @@ internal sealed class MonitorsForm : Form
                 else
                     wpText = Strings.NoFileSelected;
 
-                var btnReset = new DarkRoundedButton(Strings.MonitorResetShort, isPrimary: false, DpiScale)
+                var btnReset = new DarkRoundedButton(Strings.MonitorResetShort, isPrimary: false, DpiScale, fBtnNormal)
                 {
                     Size = new Size(S(84), S(28)),
                     Enabled = hasCustom
@@ -422,7 +447,7 @@ internal sealed class MonitorsForm : Form
                 };
                 card.Controls.Add(btnReset);
 
-                var btnPick = new DarkRoundedButton(Strings.MonitorPickShort, isPrimary: true, DpiScale)
+                var btnPick = new DarkRoundedButton(Strings.MonitorPickShort, isPrimary: true, DpiScale, fBtnPrimary)
                 {
                     Size = new Size(S(96), S(28))
                 };
@@ -438,7 +463,7 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = wpText,
                     AutoEllipsis = true,
-                    Font = PxFont(12.2f),
+                    Font = fWp,
                     ForeColor = hasCustom ? TextColor : MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
                     Location = new Point(S(14), S(48)),
@@ -451,7 +476,7 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = "Gloam:",
                     AutoSize = true,
-                    Font = PxFont(12f),
+                    Font = fMeta,
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
                     Location = new Point(S(14), S(82))
@@ -466,7 +491,7 @@ internal sealed class MonitorsForm : Form
                     _ => $"{Strings.GlobalShort} ({cfg.GammaCompensation})"
                 };
                 int gammaLeft = S(14) + TextRenderer.MeasureText("Gloam:", lblGamma.Font).Width + S(4);
-                var selGamma = new DarkSelectPill(gammaDisplay, isGloamAccent: !string.IsNullOrWhiteSpace(mc?.GammaCompensation), DpiScale)
+                var selGamma = new DarkSelectPill(gammaDisplay, isGloamAccent: !string.IsNullOrWhiteSpace(mc?.GammaCompensation), DpiScale, fPill)
                 {
                     Location = new Point(gammaLeft, S(77)),
                     Size = new Size(S(152), S(27))
@@ -489,7 +514,7 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = scaleLblTxt,
                     AutoSize = true,
-                    Font = PxFont(12f),
+                    Font = fMeta,
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
                     Location = new Point(selGamma.Right + S(16), S(82))
@@ -504,7 +529,7 @@ internal sealed class MonitorsForm : Form
                     _ => $"{Strings.GlobalShort} ({cfg.ScaleMode})"
                 };
                 int scaleLeft = lblScale.Left + TextRenderer.MeasureText(scaleLblTxt, lblScale.Font).Width + S(4);
-                var selScale = new DarkSelectPill(scaleDisplay, isGloamAccent: false, DpiScale)
+                var selScale = new DarkSelectPill(scaleDisplay, isGloamAccent: false, DpiScale, fPill)
                 {
                     Location = new Point(scaleLeft, S(77)),
                     Size = new Size(Math.Max(S(116), cardW - scaleLeft - S(14)), S(27))
@@ -542,6 +567,8 @@ internal sealed class MonitorsForm : Form
 
     private ContextMenuStrip CreateSelectorPopup(bool isGloamTheme, (string label, bool selected, Action onClick)[] options)
     {
+        DisposeOwnedPopups();
+
         var menu = new ContextMenuStrip();
         DarkHdrMenuRenderer.ApplyToMenu(menu);
         if (isGloamTheme)
@@ -554,14 +581,19 @@ internal sealed class MonitorsForm : Form
             item.Click += (_, _) => onClick();
             menu.Items.Add(item);
         }
-        _ownedPopups.Add(menu);
+        _activePopup = menu;
         return menu;
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
             DisposeOwnedPopups();
+            DisposeCardFonts();
+            _titleOwnedFont?.Dispose(); _titleOwnedFont = null;
+            _allHdrOwnedFont?.Dispose(); _allHdrOwnedFont = null;
+        }
         base.Dispose(disposing);
     }
 
@@ -677,14 +709,14 @@ internal sealed class MonitorsForm : Form
         private bool _hovered;
         private bool _pressed;
 
-        public DarkRoundedButton(string text, bool isPrimary, float scale)
+        public DarkRoundedButton(string text, bool isPrimary, float scale, Font font)
         {
             Text = text;
             _isPrimary = isPrimary;
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", Math.Max(9f, 12f * scale), isPrimary ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            Font = font;
             Cursor = Cursors.Hand;
         }
 
@@ -743,14 +775,14 @@ internal sealed class MonitorsForm : Form
         private readonly float _scale;
         private bool _hovered;
 
-        public DarkSelectPill(string text, bool isGloamAccent, float scale)
+        public DarkSelectPill(string text, bool isGloamAccent, float scale, Font font)
         {
             Text = text;
             _isGloamAccent = isGloamAccent;
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", Math.Max(9f, 11.8f * scale), FontStyle.Regular, GraphicsUnit.Pixel);
+            Font = font;
             Cursor = Cursors.Hand;
         }
 
@@ -802,13 +834,13 @@ internal sealed class MonitorsForm : Form
     {
         private readonly bool _isHdr;
 
-        public BadgePillLabel(string text, bool isHdr, float scale)
+        public BadgePillLabel(string text, bool isHdr, float scale, Font font)
         {
             Text = text;
             _isHdr = isHdr;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", Math.Max(9f, 11.2f * scale), isHdr ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            Font = font;
             var sz = TextRenderer.MeasureText(text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
             Size = new Size(sz.Width + (int)MathF.Round(16f * scale), (int)MathF.Round(22f * scale));
         }

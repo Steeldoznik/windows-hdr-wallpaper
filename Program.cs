@@ -57,6 +57,8 @@ internal sealed class AppConfig
     public string Language { get; set; } = "Auto";
     // Automatically set a BT.2390 SDR copy on target HDR monitors for taskbar Mica/Acrylic blur
     public bool SyncTaskbarBackdrop { get; set; } = true;
+    // Configurable: restore original Windows wallpaper when exiting the app
+    public bool RestoreWallpaperOnExit { get; set; } = true;
     // Folder slideshow settings (0 = Off)
     public string SlideshowFolder { get; set; } = "";
     public int SlideshowIntervalMinutes { get; set; } = 0;
@@ -76,12 +78,14 @@ internal sealed class MonitorTarget
     public float MaxLuminanceNits = 1000.0f;
 }
 
-internal readonly record struct DesktopHostInfo(IntPtr HostHwnd, IntPtr InsertAfterHwnd, bool IsRaised24H2);
+internal readonly record struct DesktopHostInfo(IntPtr HostHwnd, IntPtr InsertAfterHwnd, IntPtr ChildWorkerWHwnd, bool IsRaised24H2);
 
 internal static class Program
 {
     private const string AppName = "HdrJxrWallpaper";
-    internal const string IpcPipeName = "HdrJxrWallpaper_IPC_v1";
+    private const int MaxIpcPayloadBytes = 64 * 1024;
+    // Session-scoped pipe name matches Local\ single-instance mutex so multi-user / RDP sessions never collide
+    internal static string IpcPipeName => $"HdrJxrWallpaper_IPC_v1_S{Process.GetCurrentProcess().SessionId}";
     private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const long MaxLogBytes = 2 * 1024 * 1024;
 
@@ -94,7 +98,7 @@ internal static class Program
 
     internal static readonly string[] ContextMenuExtensions =
     {
-        ".jxr", ".wdp", ".hdp", ".png", ".avif", ".heic", ".heif", ".hif", ".jxl", ".hdr", ".jpg", ".jpeg", ".tif", ".tiff"
+        ".jxr", ".wdp", ".hdp", ".png", ".avif", ".heic", ".heif", ".hif", ".jxl", ".hdr", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"
     };
 
     [STAThread]
@@ -136,12 +140,15 @@ internal static class Program
     {
         try
         {
-            using var client = new NamedPipeClientStream(".", IpcPipeName, PipeDirection.Out);
+            using var client = new NamedPipeClientStream(".", IpcPipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
             client.Connect(1500);
             string payload = JsonSerializer.Serialize(args);
             byte[] bytes = Encoding.UTF8.GetBytes(payload);
-            client.Write(bytes, 0, bytes.Length);
-            client.Flush();
+            if (bytes.Length <= MaxIpcPayloadBytes)
+            {
+                client.Write(bytes, 0, bytes.Length);
+                client.Flush();
+            }
         }
         catch { }
     }
@@ -361,7 +368,7 @@ internal static class Program
             {
                 if (File.Exists(LogPath))
                     File.Copy(LogPath, PrevLogPath, overwrite: true);
-                File.WriteAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] HdrJxrWallpaper v1.2.0 started{Environment.NewLine}");
+                File.WriteAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] HdrJxrWallpaper v1.2.1 started{Environment.NewLine}");
             }
             catch { }
         }
@@ -407,7 +414,9 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         public float GmBaseIsHdr;
         public float UltraHdrBaseScRgb;
         public float PeakNitsCap;
-        public float Pad0, Pad1, Pad2;
+        public float OutputMode;
+        public float DisplayMaxNits;
+        public float Pad0;
         public Vector4 GmMin;
         public Vector4 GmMax;
         public Vector4 GmGamma;
@@ -415,12 +424,21 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         public Vector4 GmOffsetHdr;
     }
 
+    private enum SurfaceOutputMode
+    {
+        ScRgbFp16 = 0,
+        Pq10Bt2020 = 1,
+        SdrSrgb8 = 2
+    }
+
     private sealed class HdrSurface : IDisposable
     {
         public IntPtr Hwnd;
         public MonitorTarget Monitor;
         public string ImagePath = "";
-        public LoadedHdrImage? Image; // Owned by _imageCache (deduplicated across monitors)
+        public string ImageShortTag = "";
+        public LoadedHdrImage? Image; // Owned by _imageCache (evicted automatically after idle to free VRAM)
+        public SurfaceOutputMode OutputMode = SurfaceOutputMode.Pq10Bt2020;
         public IDXGISwapChain3 SwapChain = null!;
         public ID3D11RenderTargetView Rtv = null!;
         public IDCompositionTarget DcompTarget = null!;
@@ -453,6 +471,17 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             _onRebuild = onRebuild;
             _wmTaskbarCreated = Native.RegisterWindowMessage("TaskbarCreated");
             CreateHandle(new CreateParams { Caption = "HdrJxrWallpaperEventWatcher" });
+            // Allow TaskbarCreated & WM_DISPLAYCHANGE even if the user runs elevated (UIPI)
+            try
+            {
+                if (Handle != IntPtr.Zero)
+                {
+                    if (_wmTaskbarCreated != 0)
+                        Native.ChangeWindowMessageFilterEx(Handle, _wmTaskbarCreated, 1, IntPtr.Zero);
+                    Native.ChangeWindowMessageFilterEx(Handle, 0x007E, 1, IntPtr.Zero);
+                }
+            }
+            catch { }
         }
 
         public void PostRebuild()
@@ -509,6 +538,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private readonly ToolStripMenuItem _gammaMenu;
     private readonly ToolStripMenuItem _languageMenu;
     private readonly ToolStripMenuItem _syncBackdropItem;
+    private readonly ToolStripMenuItem _restoreOnExitItem;
     private readonly ToolStripMenuItem _contextMenuItem;
     private readonly ToolStripMenuItem _reattachItem;
     private readonly ToolStripMenuItem _autostartItem;
@@ -518,11 +548,11 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _rebuildTimer;
     private readonly System.Windows.Forms.Timer _watchdogTimer;
     private readonly System.Windows.Forms.Timer _slideshowTimer;
+    private readonly System.Windows.Forms.Timer _cacheEvictTimer;
     private readonly CancellationTokenSource _ipcCts = new();
     private readonly Random _rng = new();
     private readonly Queue<string> _shuffleBag = new();
     private string _shuffleBagFolder = "";
-    private bool _backdropToggle;
 
     private readonly Native.WndProcDelegate _wndProcDelegate;
     private readonly string _wndClassName = "HdrJxrWallpaperSurfaceClass";
@@ -558,7 +588,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         };
         Native.RegisterClassEx(ref wc);
 
-        _rebuildTimer = new System.Windows.Forms.Timer { Interval = 800 };
+        _rebuildTimer = new System.Windows.Forms.Timer { Interval = 1500 };
         _rebuildTimer.Tick += (_, _) =>
         {
             _rebuildTimer.Stop();
@@ -577,6 +607,10 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         _slideshowTimer = new System.Windows.Forms.Timer();
         _slideshowTimer.Tick += (_, _) => OnSlideshowTimerTick();
+
+        // Evicts decoded source textures + mipmaps from GPU VRAM after 45s of idle (SwapChains keep displaying at 0% GPU)
+        _cacheEvictTimer = new System.Windows.Forms.Timer { Interval = 45000 };
+        _cacheEvictTimer.Tick += (_, _) => EvictIdleTextureCache();
 
         _iconHandle = LoadAppIcon();
         _statusItem = new ToolStripMenuItem(Strings.StatusInit) { Enabled = false };
@@ -647,6 +681,17 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 SdrBackdropSync.RestoreOriginalBackdrops();
         };
 
+        _restoreOnExitItem = new ToolStripMenuItem(Strings.RestoreOnExit)
+        {
+            Checked = _config.RestoreWallpaperOnExit
+        };
+        _restoreOnExitItem.Click += (_, _) =>
+        {
+            _config.RestoreWallpaperOnExit = !_config.RestoreWallpaperOnExit;
+            _restoreOnExitItem.Checked = _config.RestoreWallpaperOnExit;
+            Program.SaveConfig(_config);
+        };
+
         _contextMenuItem = new ToolStripMenuItem(Strings.ExplorerContextMenu)
         {
             Checked = Program.IsContextMenuEnabled()
@@ -705,6 +750,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _contextMenu.Items.Add(_languageMenu);
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(_syncBackdropItem);
+        _contextMenu.Items.Add(_restoreOnExitItem);
         _contextMenu.Items.Add(_contextMenuItem);
         _contextMenu.Items.Add(_reattachItem);
         _contextMenu.Items.Add(_autostartItem);
@@ -774,21 +820,50 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 try
                 {
                     using var server = new NamedPipeServerStream(
-                        Program.IpcPipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        Program.IpcPipeName,
+                        PipeDirection.In,
+                        maxNumberOfServerInstances: 4,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync(token).ConfigureAwait(false);
 
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readCts.CancelAfter(2000);
+
                     using var ms = new MemoryStream();
-                    await server.CopyToAsync(ms, token).ConfigureAwait(false);
-                    string json = Encoding.UTF8.GetString(ms.ToArray());
-                    var args = JsonSerializer.Deserialize<string[]>(json);
-                    if (args != null && args.Length > 0)
+                    byte[] buf = new byte[4096];
+                    int total = 0;
+                    bool overflow = false;
+                    while (true)
                     {
-                        _eventWatcher.PostAction(() => HandleIpcArgs(args));
+                        int n = await server.ReadAsync(buf.AsMemory(0, buf.Length), readCts.Token).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        total += n;
+                        if (total > 64 * 1024)
+                        {
+                            overflow = true;
+                            break;
+                        }
+                        ms.Write(buf, 0, n);
                     }
+
+                    if (!overflow && ms.Length > 0)
+                    {
+                        string json = Encoding.UTF8.GetString(ms.ToArray());
+                        var args = JsonSerializer.Deserialize<string[]>(json);
+                        if (args != null && args.Length > 0)
+                        {
+                            _eventWatcher.PostAction(() => HandleIpcArgs(args));
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (OperationCanceledException)
                 {
-                    break;
+                    // Per-client read timeout; move on to next client
                 }
                 catch (Exception ex)
                 {
@@ -872,7 +947,23 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void CheckWorkerWAndSdrHealth()
     {
-        if (_surfaces.Count == 0) return;
+        // Never poke DisplayConfig / EnumWindows while a fullscreen or borderless game is active
+        if (_config.PauseInFullscreen && IsFullscreenAppActive())
+            return;
+
+        if (_surfaces.Count == 0)
+        {
+            // Self-heal when an HDR TV/monitor wakes up or reconnects after an earlier empty rebuild
+            if (!HasAnyValidConfiguredImage()) return;
+            var liveMonitors = QueryMonitors();
+            var liveTargets = ResolveTargetMonitors(liveMonitors);
+            if (liveTargets.Count > 0)
+            {
+                Program.Log($"Watchdog: {liveTargets.Count} target display(s) became active, rebuilding surfaces...");
+                RebuildSurfaces(syncBackdrop: false);
+            }
+            return;
+        }
 
         var host = FindExistingDesktopHost();
         if (host.HostHwnd == IntPtr.Zero)
@@ -894,22 +985,44 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 return;
             }
 
-            if (host.IsRaised24H2 && host.InsertAfterHwnd != IntPtr.Zero && !IsWindowBehind(s.Hwnd, host.InsertAfterHwnd))
+            if (host.IsRaised24H2 && host.InsertAfterHwnd != IntPtr.Zero)
             {
-                Program.Log($"Watchdog: 24H2 Z-order drifted on {s.Monitor.FriendlyName}, re-anchoring behind SHELLDLL_DefView");
-                Native.SetWindowPos(s.Hwnd, host.InsertAfterHwnd, 0, 0, 0, 0,
-                    Native.SWP_NOACTIVATE | Native.SWP_NOMOVE | Native.SWP_NOSIZE);
+                bool behindIcons = IsWindowBehind(s.Hwnd, host.InsertAfterHwnd);
+                bool buriedBehindWorkerW = host.ChildWorkerWHwnd != IntPtr.Zero && IsWindowBehind(s.Hwnd, host.ChildWorkerWHwnd);
+                if (!behindIcons || buriedBehindWorkerW)
+                {
+                    Program.Log($"Watchdog: 24H2 Z-order drifted on {s.Monitor.FriendlyName}, re-anchoring behind SHELLDLL_DefView");
+                    Native.SetWindowPos(s.Hwnd, host.InsertAfterHwnd, 0, 0, 0, 0,
+                        Native.SWP_NOACTIVATE | Native.SWP_NOMOVE | Native.SWP_NOSIZE);
+                }
             }
         }
 
-        var sdrMap = QuerySdrWhiteLevelsOnly();
+        // Detect HDR toggle (Win+Alt+B), resolution/layout changes, or Windows SDR brightness slider movement
+        var currentMonitors = QueryMonitors();
+        var desiredTargets = ResolveTargetMonitors(currentMonitors);
+        if (desiredTargets.Count != _surfaces.Count)
+        {
+            Program.Log("Watchdog: active target monitor count changed, rebuilding...");
+            RebuildSurfaces(syncBackdrop: false);
+            return;
+        }
+
         bool sdrChanged = false;
         foreach (var s in _surfaces)
         {
-            if (sdrMap.TryGetValue(s.Monitor.DeviceName, out float newSdr)
-                && MathF.Abs(newSdr - s.Monitor.SdrWhiteScRgb) > 0.01f)
+            var match = desiredTargets.FirstOrDefault(m => m.TargetPath.Equals(s.Monitor.TargetPath, StringComparison.OrdinalIgnoreCase));
+            if (match == null || match.Bounds != s.Monitor.Bounds || match.HdrEnabled != s.Monitor.HdrEnabled)
             {
-                s.Monitor.SdrWhiteScRgb = newSdr;
+                Program.Log($"Watchdog: monitor topology or HDR state changed on {s.Monitor.FriendlyName}, rebuilding...");
+                RebuildSurfaces(syncBackdrop: false);
+                return;
+            }
+
+            if (MathF.Abs(match.SdrWhiteScRgb - s.Monitor.SdrWhiteScRgb) > 0.01f)
+            {
+                s.Monitor.SdrWhiteScRgb = match.SdrWhiteScRgb;
+                s.Monitor.MaxLuminanceNits = match.MaxLuminanceNits;
                 sdrChanged = true;
             }
         }
@@ -931,12 +1044,42 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         return false;
     }
 
-    private static bool IsFullscreenAppActive()
+    private bool IsFullscreenAppActive()
     {
         try
         {
-            if (Native.SHQueryUserNotificationState(out int state) == 0)
-                return state == 2 || state == 3 || state == 4;
+            if (Native.SHQueryUserNotificationState(out int state) == 0 && (state == 2 || state == 3 || state == 4))
+                return true;
+
+            // Detect borderless-windowed DX12/Vulkan games that do not trigger SHQueryUserNotificationState
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+
+            IntPtr shell = Native.GetShellWindow();
+            IntPtr desktop = Native.GetDesktopWindow();
+            if (fg == shell || fg == desktop) return false;
+
+            var clsBuf = new StringBuilder(64);
+            if (Native.GetClassName(fg, clsBuf, clsBuf.Capacity) > 0)
+            {
+                string cls = clsBuf.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+                    || cls == _wndClassName)
+                    return false;
+            }
+
+            if (Native.GetWindowRect(fg, out var rc))
+            {
+                int w = rc.Right - rc.Left;
+                int h = rc.Bottom - rc.Top;
+                if (w > 0 && h > 0)
+                {
+                    var scr = Screen.FromHandle(fg).Bounds;
+                    if (rc.Left <= scr.Left + 2 && rc.Top <= scr.Top + 2
+                        && rc.Right >= scr.Right - 2 && rc.Bottom >= scr.Bottom - 2)
+                        return true;
+                }
+            }
         }
         catch { }
         return false;
@@ -1058,6 +1201,55 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             _imageCache[k].Dispose();
             _imageCache.Remove(k);
         }
+    }
+
+    private void ScheduleIdleTextureEviction()
+    {
+        _cacheEvictTimer.Stop();
+        if (_imageCache.Count > 0)
+            _cacheEvictTimer.Start();
+    }
+
+    private void EvictIdleTextureCache()
+    {
+        _cacheEvictTimer.Stop();
+        if (_imageCache.Count == 0) return;
+
+        // Keep textures resident while the user is actively interacting with the menu or setup window
+        if (_contextMenu.Visible || (_monitorsForm != null && !_monitorsForm.IsDisposed && _monitorsForm.Visible))
+        {
+            _cacheEvictTimer.Start();
+            return;
+        }
+
+        foreach (var s in _surfaces)
+            s.Image = null;
+
+        int freed = _imageCache.Count;
+        foreach (var img in _imageCache.Values)
+            img.Dispose();
+        _imageCache.Clear();
+
+        TrimGraphicsDriverMemory();
+        Program.Log($"Idle VRAM trim: evicted {freed} cached source texture(s); SwapChains remain active at 0% GPU");
+    }
+
+    private bool EnsureSurfaceImagesLoaded()
+    {
+        if (_d3dDevice == null || _d3dDevice.DeviceRemovedReason.Failure)
+            return false;
+
+        foreach (var s in _surfaces)
+        {
+            if (s.Image != null) continue;
+            string p = string.IsNullOrWhiteSpace(s.ImagePath) ? ResolveImagePathForMonitor(s.Monitor) : s.ImagePath;
+            var img = GetOrLoadImage(p, interactive: false);
+            if (img == null) return false;
+            s.ImagePath = p;
+            s.ImageShortTag = img.ShortTag;
+            s.Image = img;
+        }
+        return true;
     }
 
     private string ResolveImagePathForMonitor(MonitorTarget mon)
@@ -1217,19 +1409,29 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         }
 
         bool anyRendered = false;
-        foreach (var s in _surfaces)
+        try
         {
-            string desiredPath = ResolveImagePathForMonitor(s.Monitor);
-            var img = GetOrLoadImage(desiredPath, interactive: false);
-            if (img == null)
+            foreach (var s in _surfaces)
             {
-                RebuildSurfaces(syncBackdrop: syncBackdrop);
-                return;
+                string desiredPath = ResolveImagePathForMonitor(s.Monitor);
+                var img = GetOrLoadImage(desiredPath, interactive: false);
+                if (img == null)
+                {
+                    RebuildSurfaces(syncBackdrop: syncBackdrop);
+                    return;
+                }
+                s.ImagePath = desiredPath;
+                s.ImageShortTag = img.ShortTag;
+                s.Image = img;
+                RenderSurface(s);
+                anyRendered = true;
             }
-            s.ImagePath = desiredPath;
-            s.Image = img;
-            RenderSurface(s);
-            anyRendered = true;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"RefreshSurfacesOrRebuild render error ({ex.Message}), rebuilding...");
+            RebuildSurfaces(syncBackdrop: syncBackdrop);
+            return;
         }
 
         if (anyRendered)
@@ -1240,6 +1442,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 SyncSdrBackdropIfEnabled();
             else
                 TrimGraphicsDriverMemory();
+            ScheduleIdleTextureEviction();
             UpdateActiveStatus();
         }
     }
@@ -1248,6 +1451,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     {
         if (_dcompDevice == null || _surfaces.Count == 0)
             return;
+
+        if (_d3dDevice == null || _d3dDevice.DeviceRemovedReason.Failure)
+        {
+            RebuildSurfaces(syncBackdrop: false);
+            return;
+        }
+
+        if (!EnsureSurfaceImagesLoaded())
+        {
+            RebuildSurfaces(syncBackdrop: false);
+            return;
+        }
 
         if (refreshMonitors)
         {
@@ -1259,13 +1474,24 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             }
         }
 
-        foreach (var s in _surfaces)
+        try
         {
-            if (s.Image != null)
-                RenderSurface(s);
+            foreach (var s in _surfaces)
+            {
+                if (s.Image != null)
+                    RenderSurface(s);
+            }
+
+            _dcompDevice.Commit();
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"RerenderAllSurfacesInPlace failed ({ex.Message}), rebuilding...");
+            RebuildSurfaces(syncBackdrop: false);
+            return;
         }
 
-        _dcompDevice.Commit();
+        ScheduleIdleTextureEviction();
         if (log)
             Program.Log($"Re-rendered {_surfaces.Count} surface(s) in place (GammaComp={_config.GammaCompensation}, Scale={_config.ScaleMode}, PeakCap={_config.PeakNitsCap:F0})");
         UpdateActiveStatus();
@@ -1278,28 +1504,28 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         try
         {
-            _backdropToggle = !_backdropToggle;
-            string suffix = _backdropToggle ? "a" : "b";
+            if (!EnsureSurfaceImagesLoaded())
+                return;
+
             var jobs = new List<BackdropSyncItem>(_surfaces.Count);
 
             for (int i = 0; i < _surfaces.Count; i++)
             {
                 var s = _surfaces[i];
                 if (s.Image == null) continue;
-                string pngPath = Path.Combine(Program.GetAppDataDir(), $"backdrop_sdr_{i}_{suffix}.png");
                 jobs.Add(new BackdropSyncItem(
                     s.Monitor,
                     s.Image,
                     _config.Exposure,
                     _config.PeakNitsCap,
-                    ResolveScaleModeForMonitor(s.Monitor),
-                    pngPath));
+                    ResolveScaleModeForMonitor(s.Monitor)));
             }
 
             if (jobs.Count > 0)
             {
                 SdrBackdropSync.SyncBatchAsync(_d3dDevice, _d3dContext, _sampler, jobs, _eventWatcher.PostAction);
                 TrimGraphicsDriverMemory();
+                ScheduleIdleTextureEviction();
             }
         }
         catch (Exception ex)
@@ -1368,6 +1594,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             {
                 var surf = CreateSurface(_currentHost, mon);
                 surf.ImagePath = imgPath;
+                surf.ImageShortTag = img.ShortTag;
                 surf.Image = img;
                 RenderSurface(surf);
                 _surfaces.Add(surf);
@@ -1402,6 +1629,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         else
             TrimGraphicsDriverMemory();
 
+        ScheduleIdleTextureEviction();
         UpdateActiveStatus();
     }
 
@@ -1433,7 +1661,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             var s = _surfaces[0];
             string gMode = ResolveGammaModeForMonitor(s.Monitor);
             string gTag = gMode != "Off" ? $" [{gMode}]" : "";
-            string imgInfo = s.Image != null && !string.IsNullOrWhiteSpace(s.Image.ShortTag) ? $" ({s.Image.ShortTag})" : "";
+            string imgInfo = !string.IsNullOrWhiteSpace(s.ImageShortTag) ? $" ({s.ImageShortTag})" : "";
             UpdateStatusText($"{s.Monitor.FriendlyName}{gTag} - {Path.GetFileName(s.ImagePath)}{imgInfo}");
             return;
         }
@@ -1443,8 +1671,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         if (distinctFiles.Count == 1)
         {
             string names = string.Join(" + ", _surfaces.Select(s => s.Monitor.FriendlyName));
-            var firstImg = _surfaces[0].Image;
-            string imgInfo = firstImg != null && !string.IsNullOrWhiteSpace(firstImg.ShortTag) ? $" ({firstImg.ShortTag})" : "";
+            string tag = _surfaces[0].ImageShortTag;
+            string imgInfo = !string.IsNullOrWhiteSpace(tag) ? $" ({tag})" : "";
             UpdateStatusText($"{names} - {distinctFiles[0]}{imgInfo}");
         }
         else
@@ -1458,9 +1686,10 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     {
         var surf = new HdrSurface(mon);
 
-        uint exStyle = Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOREDIRECTIONBITMAP;
-        if (host.IsRaised24H2)
-            exStyle |= Native.WS_EX_LAYERED;
+        // On Win11 24H2+ Raised Desktop, use WS_EX_LAYERED + opaque LWA_ALPHA without WS_EX_NOREDIRECTIONBITMAP
+        // (combining WS_EX_NOREDIRECTIONBITMAP with SetLayeredWindowAttributes can fail with ERROR_INVALID_PARAMETER).
+        uint exStyle = Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT;
+        exStyle |= host.IsRaised24H2 ? Native.WS_EX_LAYERED : Native.WS_EX_NOREDIRECTIONBITMAP;
 
         surf.Hwnd = Native.CreateWindowEx(
             exStyle,
@@ -1473,53 +1702,138 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         if (surf.Hwnd == IntPtr.Zero)
             throw new InvalidOperationException($"CreateWindowEx failed: {Marshal.GetLastWin32Error()}");
 
-        if (host.IsRaised24H2)
-            Native.SetLayeredWindowAttributes(surf.Hwnd, 0, 255, Native.LWA_ALPHA);
-
-        var scDesc = new SwapChainDescription1
+        try
         {
-            Width = (uint)mon.Bounds.Width,
-            Height = (uint)mon.Bounds.Height,
-            Format = Format.R16G16B16A16_Float,
-            Stereo = false,
-            SampleDescription = new SampleDescription(1, 0),
-            BufferUsage = Usage.RenderTargetOutput,
-            BufferCount = 2,
-            Scaling = Scaling.Stretch,
-            SwapEffect = SwapEffect.FlipSequential,
-            AlphaMode = AlphaMode.Premultiplied,
-            Flags = SwapChainFlags.None
-        };
+            if (host.IsRaised24H2)
+                Native.SetLayeredWindowAttributes(surf.Hwnd, 0, 255, Native.LWA_ALPHA);
 
-        using var sc1 = _dxgiFactory!.CreateSwapChainForComposition(_d3dDevice!, scDesc);
-        surf.SwapChain = sc1.QueryInterface<IDXGISwapChain3>();
+            string colorSpaceLabel;
+            SwapChainColorSpaceSupportFlags support = SwapChainColorSpaceSupportFlags.None;
 
-        var support = surf.SwapChain.CheckColorSpaceSupport(ColorSpaceType.RgbFullG10NoneP709);
-        surf.SwapChain.SetColorSpace1(ColorSpaceType.RgbFullG10NoneP709);
+            if (mon.HdrEnabled)
+            {
+                // Primary optimized HDR path: 10-bit PQ BT.2020 (32 bpp, half VRAM of FP16, exact HDMI/DP HDR10 wire format)
+                IDXGISwapChain3? pqSc = null;
+                try
+                {
+                    var pqDesc = new SwapChainDescription1
+                    {
+                        Width = (uint)mon.Bounds.Width,
+                        Height = (uint)mon.Bounds.Height,
+                        Format = Format.R10G10B10A2_UNorm,
+                        Stereo = false,
+                        SampleDescription = new SampleDescription(1, 0),
+                        BufferUsage = Usage.RenderTargetOutput,
+                        BufferCount = 2,
+                        Scaling = Scaling.Stretch,
+                        SwapEffect = SwapEffect.FlipSequential,
+                        AlphaMode = AlphaMode.Ignore,
+                        Flags = SwapChainFlags.None
+                    };
+                    using var sc1 = _dxgiFactory!.CreateSwapChainForComposition(_d3dDevice!, pqDesc);
+                    pqSc = sc1.QueryInterface<IDXGISwapChain3>();
+                    support = pqSc.CheckColorSpaceSupport(ColorSpaceType.RgbFullG2084NoneP2020);
+                    if ((support & SwapChainColorSpaceSupportFlags.Present) != 0)
+                    {
+                        pqSc.SetColorSpace1(ColorSpaceType.RgbFullG2084NoneP2020);
+                        surf.SwapChain = pqSc;
+                        surf.OutputMode = SurfaceOutputMode.Pq10Bt2020;
+                        pqSc = null;
+                    }
+                    else
+                    {
+                        pqSc.Dispose();
+                        pqSc = null;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    pqSc?.Dispose();
+                    Program.Log($"PQ10 SwapChain unavailable on {mon.FriendlyName} ({ex.Message}), falling back to FP16 scRGB");
+                }
 
-        _dcompDevice!.CreateTargetForHwnd(surf.Hwnd, true, out var target).CheckError();
-        _dcompDevice.CreateVisual(out var visual).CheckError();
-        visual.SetContent(surf.SwapChain).CheckError();
-        target.SetRoot(visual).CheckError();
-        surf.DcompTarget = target;
-        surf.DcompVisual = visual;
+                if (surf.SwapChain == null)
+                {
+                    var fp16Desc = new SwapChainDescription1
+                    {
+                        Width = (uint)mon.Bounds.Width,
+                        Height = (uint)mon.Bounds.Height,
+                        Format = Format.R16G16B16A16_Float,
+                        Stereo = false,
+                        SampleDescription = new SampleDescription(1, 0),
+                        BufferUsage = Usage.RenderTargetOutput,
+                        BufferCount = 2,
+                        Scaling = Scaling.Stretch,
+                        SwapEffect = SwapEffect.FlipSequential,
+                        AlphaMode = AlphaMode.Ignore,
+                        Flags = SwapChainFlags.None
+                    };
+                    using var sc1 = _dxgiFactory!.CreateSwapChainForComposition(_d3dDevice!, fp16Desc);
+                    surf.SwapChain = sc1.QueryInterface<IDXGISwapChain3>();
+                    support = surf.SwapChain.CheckColorSpaceSupport(ColorSpaceType.RgbFullG10NoneP709);
+                    surf.SwapChain.SetColorSpace1(ColorSpaceType.RgbFullG10NoneP709);
+                    surf.OutputMode = SurfaceOutputMode.ScRgbFp16;
+                    colorSpaceLabel = $"FP16 G10_P709 ({support})";
+                }
+                else
+                {
+                    colorSpaceLabel = $"PQ10 G2084_P2020 ({support})";
+                }
+            }
+            else
+            {
+                // SDR display manually enabled by user: 8-bit sRGB SwapChain + BT.2390 tone mapping (prevents clipping & halves VRAM)
+                var sdrDesc = new SwapChainDescription1
+                {
+                    Width = (uint)mon.Bounds.Width,
+                    Height = (uint)mon.Bounds.Height,
+                    Format = Format.B8G8R8A8_UNorm,
+                    Stereo = false,
+                    SampleDescription = new SampleDescription(1, 0),
+                    BufferUsage = Usage.RenderTargetOutput,
+                    BufferCount = 2,
+                    Scaling = Scaling.Stretch,
+                    SwapEffect = SwapEffect.FlipSequential,
+                    AlphaMode = AlphaMode.Ignore,
+                    Flags = SwapChainFlags.None
+                };
+                using var sc1 = _dxgiFactory!.CreateSwapChainForComposition(_d3dDevice!, sdrDesc);
+                surf.SwapChain = sc1.QueryInterface<IDXGISwapChain3>();
+                support = surf.SwapChain.CheckColorSpaceSupport(ColorSpaceType.RgbFullG22NoneP709);
+                surf.SwapChain.SetColorSpace1(ColorSpaceType.RgbFullG22NoneP709);
+                surf.OutputMode = SurfaceOutputMode.SdrSrgb8;
+                colorSpaceLabel = $"SDR8 G22_P709 ({support})";
+            }
 
-        IntPtr style = Native.GetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE);
-        long newStyle = (style.ToInt64() & ~Native.WS_POPUP) | Native.WS_CHILD | Native.WS_VISIBLE;
-        Native.SetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE, new IntPtr(newStyle));
-        Native.SetParent(surf.Hwnd, host.HostHwnd);
+            IntPtr style = Native.GetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE);
+            long newStyle = (style.ToInt64() & ~Native.WS_POPUP) | Native.WS_CHILD | Native.WS_VISIBLE;
+            Native.SetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE, new IntPtr(newStyle));
+            Native.SetParent(surf.Hwnd, host.HostHwnd);
 
-        var pt = new Native.POINT { X = mon.Bounds.X, Y = mon.Bounds.Y };
-        Native.ScreenToClient(host.HostHwnd, ref pt);
-        Native.SetWindowPos(surf.Hwnd, host.InsertAfterHwnd, pt.X, pt.Y, mon.Bounds.Width, mon.Bounds.Height,
-            Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_FRAMECHANGED);
+            var pt = new Native.POINT { X = mon.Bounds.X, Y = mon.Bounds.Y };
+            Native.ScreenToClient(host.HostHwnd, ref pt);
+            Native.SetWindowPos(surf.Hwnd, host.InsertAfterHwnd, pt.X, pt.Y, mon.Bounds.Width, mon.Bounds.Height,
+                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_FRAMECHANGED);
 
-        using var backBuffer = surf.SwapChain.GetBuffer<ID3D11Texture2D>(0);
-        surf.Rtv = _d3dDevice!.CreateRenderTargetView(backBuffer);
+            _dcompDevice!.CreateTargetForHwnd(surf.Hwnd, true, out var target).CheckError();
+            _dcompDevice.CreateVisual(out var visual).CheckError();
+            visual.SetContent(surf.SwapChain).CheckError();
+            target.SetRoot(visual).CheckError();
+            surf.DcompTarget = target;
+            surf.DcompVisual = visual;
 
-        string gMode = ResolveGammaModeForMonitor(mon);
-        Program.Log($"Surface ready: {mon.FriendlyName} {mon.Bounds.Width}x{mon.Bounds.Height} SDRWhite={mon.SdrWhiteScRgb * 80f:F0}nits Peak={mon.MaxLuminanceNits:F0}nits GammaComp={gMode} | ColorSpace=G10_P709 ({support})");
-        return surf;
+            using var backBuffer = surf.SwapChain.GetBuffer<ID3D11Texture2D>(0);
+            surf.Rtv = _d3dDevice!.CreateRenderTargetView(backBuffer);
+
+            string gMode = ResolveGammaModeForMonitor(mon);
+            Program.Log($"Surface ready: {mon.FriendlyName} {mon.Bounds.Width}x{mon.Bounds.Height} SDRWhite={mon.SdrWhiteScRgb * 80f:F0}nits Peak={mon.MaxLuminanceNits:F0}nits GammaComp={gMode} | ColorSpace={colorSpaceLabel}");
+            return surf;
+        }
+        catch
+        {
+            surf.Dispose();
+            throw;
+        }
     }
 
     private void RenderSurface(HdrSurface surf)
@@ -1572,6 +1886,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             GmBaseIsHdr = gmBaseIsHdr,
             UltraHdrBaseScRgb = ultraHdrBaseScRgb,
             PeakNitsCap = _config.PeakNitsCap,
+            OutputMode = (float)(int)surf.OutputMode,
+            DisplayMaxNits = surf.Monitor.MaxLuminanceNits,
             GmMin = gmMin,
             GmMax = gmMax,
             GmGamma = gmGamma,
@@ -1783,6 +2099,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _gammaMenu.Text = Strings.GammaMenu;
         _languageMenu.Text = Strings.LanguageMenu;
         _syncBackdropItem.Text = Strings.SyncBackdrop;
+        _restoreOnExitItem.Text = Strings.RestoreOnExit;
         _contextMenuItem.Text = Strings.ExplorerContextMenu;
         _reattachItem.Text = Strings.Reattach;
         _autostartItem.Text = Strings.Autostart;
@@ -1800,6 +2117,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _brightnessSlider.Invalidate();
 
         _syncBackdropItem.Checked = _config.SyncTaskbarBackdrop;
+        _restoreOnExitItem.Checked = _config.RestoreWallpaperOnExit;
         _contextMenuItem.Checked = Program.IsContextMenuEnabled();
         _autostartItem.Checked = Program.IsAutostartEnabled();
 
@@ -1949,7 +2267,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         AddLanguageOption("English", "en");
     }
 
-    private (bool isHdr, float sdrWhiteScRgb) QueryMonitorHdrForHwnd(IntPtr hwnd)
+    private (bool isHdr, float sdrWhiteScRgb, float gammaComp) QueryMonitorHdrForHwnd(IntPtr hwnd)
     {
         try
         {
@@ -1957,10 +2275,13 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             var mons = QueryMonitors();
             var m = mons.FirstOrDefault(x => x.DeviceName.Equals(scr.DeviceName, StringComparison.OrdinalIgnoreCase));
             if (m != null)
-                return (m.HdrEnabled, m.SdrWhiteScRgb);
+            {
+                float gComp = GammaModeToValue(ResolveGammaModeForMonitor(m));
+                return (m.HdrEnabled, m.SdrWhiteScRgb, gComp);
+            }
         }
         catch { }
-        return (false, 2.5f);
+        return (false, 2.5f, 0f);
     }
 
     private void ShowMonitorsWindow()
@@ -2167,7 +2488,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         using var font = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Pixel);
         using var textBrush = new SolidBrush(System.Drawing.Color.FromArgb(255, 255, 210, 90));
-        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         g.DrawString("HDR", font, textBrush, new RectangleF(0, 1, 32, 31), sf);
 
         IntPtr hIcon = bmp.GetHicon();
@@ -2192,14 +2513,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     {
         IntPtr progman = Native.FindWindow("Progman", null);
         if (progman == IntPtr.Zero)
-            return new DesktopHostInfo(IntPtr.Zero, IntPtr.Zero, false);
+            return new DesktopHostInfo(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, false);
 
         IntPtr defViewInProgman = Native.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
         if (defViewInProgman != IntPtr.Zero)
         {
             IntPtr childWorkerW = Native.FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
             if (childWorkerW != IntPtr.Zero)
-                return new DesktopHostInfo(progman, defViewInProgman, IsRaised24H2: true);
+                return new DesktopHostInfo(progman, defViewInProgman, childWorkerW, IsRaised24H2: true);
         }
 
         IntPtr workerW = IntPtr.Zero;
@@ -2218,17 +2539,24 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         if (workerW == IntPtr.Zero && defViewInProgman != IntPtr.Zero)
             workerW = Native.FindWindowEx(IntPtr.Zero, progman, "WorkerW", null);
 
-        return new DesktopHostInfo(workerW, IntPtr.Zero, IsRaised24H2: false);
+        return new DesktopHostInfo(workerW, IntPtr.Zero, IntPtr.Zero, IsRaised24H2: false);
     }
 
     private static DesktopHostInfo FindOrSpawnDesktopHost()
     {
         IntPtr progman = Native.FindWindow("Progman", null);
         if (progman == IntPtr.Zero)
-            return new DesktopHostInfo(IntPtr.Zero, IntPtr.Zero, false);
+            return new DesktopHostInfo(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, false);
 
         Native.SendMessageTimeout(progman, 0x052C, new UIntPtr(0xD), new IntPtr(1), 0, 1000, out _);
-        return FindExistingDesktopHost();
+        var host = FindExistingDesktopHost();
+        if (host.HostHwnd == IntPtr.Zero)
+        {
+            // Fallback for older Windows 10 builds where 0x052C(0, 0) spawns WorkerW
+            Native.SendMessageTimeout(progman, 0x052C, UIntPtr.Zero, IntPtr.Zero, 0, 1000, out _);
+            host = FindExistingDesktopHost();
+        }
+        return host;
     }
 
     private static Dictionary<string, float> QuerySdrWhiteLevelsOnly()
@@ -2264,49 +2592,81 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private List<MonitorTarget> QueryMonitors()
     {
-        var map = new Dictionary<string, (string friendly, string path, bool hdr, uint bits, float sdrWhite)>(StringComparer.OrdinalIgnoreCase);
-        Native.GetDisplayConfigBufferSizes(2, out uint pc, out uint mc);
-        var paths = new Native.DISPLAYCONFIG_PATH_INFO[pc];
-        var modes = new Native.DISPLAYCONFIG_MODE_INFO[mc];
-        if (Native.QueryDisplayConfig(2, ref pc, paths, ref mc, modes, IntPtr.Zero) == 0)
+        var map = new Dictionary<string, (string friendly, string path, bool hdr, bool hdrAuthoritative, uint bits, float sdrWhite)>(StringComparer.OrdinalIgnoreCase);
+        bool is24H2OrLater = Environment.OSVersion.Version.Build >= 26100;
+
+        if (Native.GetDisplayConfigBufferSizes(2, out uint pc, out uint mc) == 0 && pc > 0)
         {
-            for (int i = 0; i < pc; i++)
+            var paths = new Native.DISPLAYCONFIG_PATH_INFO[pc];
+            var modes = new Native.DISPLAYCONFIG_MODE_INFO[mc];
+            if (Native.QueryDisplayConfig(2, ref pc, paths, ref mc, modes, IntPtr.Zero) == 0)
             {
-                var src = new Native.DISPLAYCONFIG_SOURCE_DEVICE_NAME();
-                src.header.type = 1;
-                src.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_SOURCE_DEVICE_NAME>();
-                src.header.adapterId = paths[i].sourceInfo.adapterId;
-                src.header.id = paths[i].sourceInfo.id;
-                Native.DisplayConfigGetDeviceInfo(ref src);
+                for (int i = 0; i < pc; i++)
+                {
+                    var src = new Native.DISPLAYCONFIG_SOURCE_DEVICE_NAME();
+                    src.header.type = 1;
+                    src.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_SOURCE_DEVICE_NAME>();
+                    src.header.adapterId = paths[i].sourceInfo.adapterId;
+                    src.header.id = paths[i].sourceInfo.id;
+                    if (Native.DisplayConfigGetDeviceInfo(ref src) != 0) continue;
 
-                var tgt = new Native.DISPLAYCONFIG_TARGET_DEVICE_NAME();
-                tgt.header.type = 2;
-                tgt.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_TARGET_DEVICE_NAME>();
-                tgt.header.adapterId = paths[i].targetInfo.adapterId;
-                tgt.header.id = paths[i].targetInfo.id;
-                Native.DisplayConfigGetDeviceInfo(ref tgt);
+                    var tgt = new Native.DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                    tgt.header.type = 2;
+                    tgt.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_TARGET_DEVICE_NAME>();
+                    tgt.header.adapterId = paths[i].targetInfo.adapterId;
+                    tgt.header.id = paths[i].targetInfo.id;
+                    Native.DisplayConfigGetDeviceInfo(ref tgt);
 
-                var col = new Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO();
-                col.header.type = 9;
-                col.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>();
-                col.header.adapterId = paths[i].targetInfo.adapterId;
-                col.header.id = paths[i].targetInfo.id;
-                Native.DisplayConfigGetDeviceInfo(ref col);
+                    bool hdrEnabled = false;
+                    bool hdrAuthoritative = false;
+                    uint bitsPerCh = 8;
 
-                var sdr = new Native.DISPLAYCONFIG_SDR_WHITE_LEVEL();
-                sdr.header.type = 11;
-                sdr.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_SDR_WHITE_LEVEL>();
-                sdr.header.adapterId = paths[i].targetInfo.adapterId;
-                sdr.header.id = paths[i].targetInfo.id;
-                float sdrWhiteScRgb = 2.5f;
-                if (Native.DisplayConfigGetDeviceInfo(ref sdr) == 0 && sdr.sdrWhiteLevel >= 1000)
-                    sdrWhiteScRgb = sdr.sdrWhiteLevel / 1000.0f;
+                    if (is24H2OrLater)
+                    {
+                        // Win11 24H2+: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 separates HDR (mode=2) from SDR ACM (mode=1)
+                        var col2 = new Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2();
+                        col2.header.type = 15;
+                        col2.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2>();
+                        col2.header.adapterId = paths[i].targetInfo.adapterId;
+                        col2.header.id = paths[i].targetInfo.id;
+                        if (Native.DisplayConfigGetDeviceInfo(ref col2) == 0)
+                        {
+                            hdrEnabled = col2.activeColorMode == 2; // DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR
+                            hdrAuthoritative = true;
+                            bitsPerCh = col2.bitsPerColorChannel;
+                        }
+                    }
 
-                map[src.viewGdiDeviceName] = (tgt.friendlyName, tgt.path ?? "", (col.value & 2) != 0, col.bitsPerColorChannel, sdrWhiteScRgb);
+                    if (!hdrAuthoritative)
+                    {
+                        var col = new Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO();
+                        col.header.type = 9;
+                        col.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>();
+                        col.header.adapterId = paths[i].targetInfo.adapterId;
+                        col.header.id = paths[i].targetInfo.id;
+                        if (Native.DisplayConfigGetDeviceInfo(ref col) == 0)
+                        {
+                            hdrEnabled = (col.value & 2) != 0;
+                            bitsPerCh = col.bitsPerColorChannel;
+                        }
+                    }
+
+                    var sdr = new Native.DISPLAYCONFIG_SDR_WHITE_LEVEL();
+                    sdr.header.type = 11;
+                    sdr.header.size = (uint)Marshal.SizeOf<Native.DISPLAYCONFIG_SDR_WHITE_LEVEL>();
+                    sdr.header.adapterId = paths[i].targetInfo.adapterId;
+                    sdr.header.id = paths[i].targetInfo.id;
+                    float sdrWhiteScRgb = 2.5f;
+                    if (Native.DisplayConfigGetDeviceInfo(ref sdr) == 0 && sdr.sdrWhiteLevel >= 1000)
+                        sdrWhiteScRgb = sdr.sdrWhiteLevel / 1000.0f;
+
+                    map[src.viewGdiDeviceName] = (tgt.friendlyName, tgt.path ?? "", hdrEnabled, hdrAuthoritative, bitsPerCh, sdrWhiteScRgb);
+                }
             }
         }
 
         var peakMap = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var dxgiHdrMap = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         if (_dxgiFactory != null)
         {
             try
@@ -2325,6 +2685,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                                     var d = out6.Description1;
                                     if (d.MaxLuminance > 80f)
                                         peakMap[d.DeviceName] = d.MaxLuminance;
+                                    // Distinguishes true HDR (G2084_P2020) from SDR Auto Color Management (G22_P709) on Win10/11
+                                    dxgiHdrMap[d.DeviceName] = (d.ColorSpace == ColorSpaceType.RgbFullG2084NoneP2020);
                                 }
                             }
                         }
@@ -2339,13 +2701,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         {
             map.TryGetValue(s.DeviceName, out var info);
             peakMap.TryGetValue(s.DeviceName, out float peak);
+
+            bool isHdr = info.hdrAuthoritative
+                ? info.hdr
+                : (dxgiHdrMap.TryGetValue(s.DeviceName, out bool dxgiHdr) ? dxgiHdr : info.hdr);
+
             list.Add(new MonitorTarget
             {
                 DeviceName = s.DeviceName,
                 FriendlyName = string.IsNullOrWhiteSpace(info.friendly) ? s.DeviceName : info.friendly,
                 TargetPath = string.IsNullOrWhiteSpace(info.path) ? s.DeviceName : info.path,
                 Bounds = s.Bounds,
-                HdrEnabled = info.hdr,
+                HdrEnabled = isHdr,
                 BitsPerChannel = info.bits,
                 SdrWhiteScRgb = info.sdrWhite > 0 ? info.sdrWhite : 2.5f,
                 MaxLuminanceNits = peak > 80f ? peak : 1000.0f
@@ -2358,6 +2725,10 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     {
         if (disposing)
         {
+            SdrBackdropSync.CancelPendingSync();
+            if (_config.RestoreWallpaperOnExit)
+                SdrBackdropSync.RestoreOriginalBackdrops();
+
             _ipcCts.Cancel();
             _ipcCts.Dispose();
             SystemEvents.DisplaySettingsChanged -= OnSystemEvent;
@@ -2366,6 +2737,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             _watchdogTimer.Dispose();
             _slideshowTimer.Dispose();
             _rebuildTimer.Dispose();
+            _cacheEvictTimer.Dispose();
             _eventWatcher.DestroyHandle();
             _monitorsForm?.Close();
             _monitorsForm?.Dispose();
@@ -2404,6 +2776,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct WNDCLASSEX
         {
@@ -2426,6 +2799,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DISPLAYCONFIG_SOURCE_DEVICE_NAME { public HEADER header; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string viewGdiDeviceName; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DISPLAYCONFIG_TARGET_DEVICE_NAME { public HEADER header; public uint flags; public uint tech; public ushort mfg; public ushort prod; public uint conn; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string friendlyName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string path; }
         [StructLayout(LayoutKind.Sequential)] public struct DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { public HEADER header; public uint value; public uint colorEncoding; public uint bitsPerColorChannel; }
+        [StructLayout(LayoutKind.Sequential)] public struct DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 { public HEADER header; public uint value; public uint colorEncoding; public uint bitsPerColorChannel; public uint activeColorMode; }
         [StructLayout(LayoutKind.Sequential)] public struct DISPLAYCONFIG_SDR_WHITE_LEVEL { public HEADER header; public uint sdrWhiteLevel; }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string? lpModuleName);
@@ -2450,6 +2824,12 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string lpString);
+        [DllImport("user32.dll")] public static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeInfo);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int pquns);
 
         [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint p, out uint m);
@@ -2457,6 +2837,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DEVICE_NAME req);
         [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME req);
         [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO req);
+        [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 req);
         [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SDR_WHITE_LEVEL req);
     }
 }

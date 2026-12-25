@@ -8,7 +8,7 @@ cbuffer Params : register(b0) {
     float gmWeight;
     float gmBaseIsHdr;
     float peakNitsCap;
-    float pad0;
+    float srcMaxNits;     // Dynamic source peak nits for BT.2390 (defaults to 1200 if <= 200)
     float4 gmMin;
     float4 gmMax;
     float4 gmGamma;
@@ -89,9 +89,15 @@ float3 HlgToScRgb(float3 hlg, float pMode) {
     float3 lo = (hlg * hlg) / 3.0;
     float3 hi = (exp((hlg - c) / a) + b) / 12.0;
     float3 scene = lerp(hi, lo, step(hlg, 0.5));
-    float3 lumaCoeff = (pMode > 0.5 && pMode < 1.5)
-        ? float3(0.2627, 0.6780, 0.0593)
-        : float3(0.2126, 0.7152, 0.0722);
+
+    float3 lumaCoeff;
+    if (pMode > 0.5 && pMode < 1.5)
+        lumaCoeff = float3(0.2627, 0.6780, 0.0593);       // BT.2020
+    else if (pMode >= 1.5)
+        lumaCoeff = float3(0.2289746, 0.6917385, 0.0792869); // Display P3 D65
+    else
+        lumaCoeff = float3(0.2126, 0.7152, 0.0722);       // BT.709
+
     float Ys = max(dot(scene, lumaCoeff), 1e-6);
     return scene * pow(Ys, 0.2) * 12.5;
 }
@@ -108,11 +114,11 @@ static const float3x3 P3_TO_BT709 = float3x3(
     -0.0196376, -0.0786361,  1.0982737
 );
 
-float BT2390(float nits) {
-    const float srcMax = 1200.0;
+float BT2390(float nits, float peakSrc) {
+    float srcMax = clamp(peakSrc > 250.0 ? peakSrc : 1200.0, 250.0, 10000.0);
     const float dstMax = 180.0;
     float pqSrcMax = LinearToPQScalar(srcMax);
-    float E1 = LinearToPQScalar(nits) / pqSrcMax;
+    float E1 = min(LinearToPQScalar(nits) / pqSrcMax, 1.0);
     float maxLum = LinearToPQScalar(dstMax) / pqSrcMax;
     float KS = max(0.0, 1.5 * maxLum - 0.5);
     float E2 = E1;
@@ -134,22 +140,31 @@ float4 PSMain(VSOut i) : SV_Target {
 
     float3 raw = srcTex.Sample(linSamp, i.uv).rgb;
     float3 c;
+    bool alreadySdrRange = false;
 
     if (transferMode < 0.5) {
         c = raw;
     } else if (transferMode < 1.5) {
-        return float4(LinearToSrgb(SrgbToLinear(saturate(raw)) * exposure), 1.0);
+        // Wide-gamut sRGB (e.g. Display P3 / BT.2020) still needs primaries conversion below
+        c = SrgbToLinear(saturate(raw));
+        alreadySdrRange = true;
     } else if (transferMode < 2.5) {
         c = PqToScRgb(saturate(raw));
     } else if (transferMode < 3.5) {
         c = HlgToScRgb(saturate(raw), primariesMode);
     } else {
-        float3 sdrLin = SrgbToLinear(saturate(raw));
-        float3 gVal = saturate(gainTex.Sample(linSamp, i.uv).rgb);
-        float3 logBoost = lerp(gmMin.rgb, gmMax.rgb, pow(max(gVal, 0.0), 1.0 / max(gmGamma.rgb, 0.01)));
-        float w = (gmBaseIsHdr > 0.5) ? (gmWeight - 1.0) : gmWeight;
-        float3 hdrLin = (sdrLin + gmOffsetSdr.rgb) * exp2(logBoost * w) - gmOffsetHdr.rgb;
-        c = max(hdrLin, 0.0) * ultraHdrBaseScRgb;
+        float3 baseLin = SrgbToLinear(saturate(raw));
+        if (gmBaseIsHdr < 0.5 && gmWeight <= 0.001) {
+            // Use the authored SDR base rendition of Ultra HDR directly
+            c = baseLin;
+            alreadySdrRange = true;
+        } else {
+            float3 gVal = saturate(gainTex.Sample(linSamp, i.uv).rgb);
+            float3 logBoost = lerp(gmMin.rgb, gmMax.rgb, pow(max(gVal, 0.0), 1.0 / max(gmGamma.rgb, 0.01)));
+            float w = (gmBaseIsHdr > 0.5) ? (gmWeight - 1.0) : gmWeight;
+            float3 hdrLin = (baseLin + gmOffsetSdr.rgb) * exp2(logBoost * w) - gmOffsetHdr.rgb;
+            c = max(hdrLin, 0.0) * ultraHdrBaseScRgb;
+        }
     }
 
     if (primariesMode > 0.5 && primariesMode < 1.5) {
@@ -159,6 +174,21 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     c *= exposure;
+
+    float Y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if (Y <= 1e-6) {
+        return float4(0, 0, 0, 1);
+    }
+
+    float minC = min(c.r, min(c.g, c.b));
+    if (minC < 0.0) {
+        float t = Y / (Y - minC);
+        c = Y + t * (c - Y);
+    }
+
+    if (alreadySdrRange) {
+        return float4(LinearToSrgb(c), 1.0);
+    }
 
     if (peakNitsCap > 1.0) {
         float mPre = max(c.r, max(c.g, c.b));
@@ -172,19 +202,8 @@ float4 PSMain(VSOut i) : SV_Target {
         }
     }
 
-    float Y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if (Y <= 1e-6) {
-        return float4(0, 0, 0, 1);
-    }
-
-    float minC = min(c.r, min(c.g, c.b));
-    if (minC < 0.0) {
-        float t = Y / (Y - minC);
-        c = Y + t * (c - Y);
-    }
-
     float M = max(c.r, max(c.g, c.b));
-    float mOut = BT2390(M * 80.0);
+    float mOut = BT2390(M * 80.0, srcMaxNits);
     c *= (mOut / max(1e-6, M));
 
     return float4(LinearToSrgb(c), 1.0);

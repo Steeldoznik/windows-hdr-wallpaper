@@ -35,6 +35,8 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     private static readonly System.Drawing.Color MutedTextColor = System.Drawing.Color.FromArgb(148, 160, 184);
     private static readonly System.Drawing.Color AccentCyan = System.Drawing.Color.FromArgb(56, 198, 244);
     private static readonly System.Drawing.Color AccentGloam = System.Drawing.Color.FromArgb(255, 86, 72);
+    // Shared immutable font instance prevents GDI HFONT leaks across transient ContextMenuStrip popups
+    private static readonly Font SharedMenuFont = new("Segoe UI", 9.5f, FontStyle.Regular);
 
     public DarkHdrMenuRenderer() : base(new DarkHdrColorTable())
     {
@@ -46,7 +48,7 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         menu.Renderer = new DarkHdrMenuRenderer();
         menu.BackColor = BgColor;
         menu.ForeColor = TextColor;
-        menu.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        menu.Font = SharedMenuFont;
         menu.Padding = new Padding(4, 12, 4, 6);
         menu.ShowImageMargin = true;
         menu.HandleCreated += (_, _) => EnableDarkRoundedWindow(menu.Handle);
