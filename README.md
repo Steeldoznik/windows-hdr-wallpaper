@@ -52,24 +52,6 @@ If you use an **OLED monitor** or **HDR TV** on Windows with HDR enabled, native
 
 ---
 
-## Key Features
-
-- **Optimized 10-bit HDR10 PQ pipeline (with FP16 scRGB &amp; SDR fallbacks):** Renders native `DXGI_FORMAT_R10G10B10A2_UNORM` (`G2084_NONE_P2020`) with triangular PDF dithering (preserving pure `0.0` OLED black without banding) via **Direct3D 11 + DirectComposition**, cutting SwapChain VRAM in half compared to FP16 while automatically falling back to `R16G16B16A16_FLOAT` (`G10_NONE_P709`) if needed. Manually enabled SDR displays receive smooth BT.2390 tone-mapped `B8G8R8A8_UNORM` output instead of clipping.
-- **0% Idle CPU/GPU &amp; Automatic Idle VRAM Trim:** Renders a single static frame only on changes (zero VRR/G-Sync flicker). After 45 seconds of inactivity, decoded source textures and mipmaps are automatically evicted from GPU VRAM while the SwapChain remains active at 0% GPU.
-- **Per-Monitor HDR Wallpapers &amp; Dedicated Dark Setup Window:** Open **Monitors -> Configure per-monitor wallpapers...** to enable/disable individual screens, assign different HDR wallpapers per monitor, and configure per-monitor **Gloam Gamma** and **Fill / Fit (OLED black) / Stretch** scaling. Accurate HDR vs SDR Auto Color Management (ACM) detection prevents Windows 11 ACM SDR monitors from being misidentified as HDR.
-- **OLED Care (Peak Nits Cap + Live Brightness Slider):**
-  - **Live HDR Brightness slider (10% - 150%)** right in the tray menu (`PerMonitorV2` DPI-aware).
-  - **OLED Peak Nits Cap (Unlimited / 1000 / 600 / 400 / 250 nits):** Soft highlight roll-off that tames harsh specular highlights to reduce static OLED burn-in risk without darkening shadows or midtones.
-  - **Fit (OLED)** scaling mode displays mismatched aspect ratios uncropped with pure `0.0` black bars (turned-off OLED pixels).
-- **Automatic Mica / Acrylic Taskbar Blur Sync (with Configurable Restore on Exit):** Renders a GPU ITU-R BT.2390 tone-mapped SDR backdrop asynchronously (or uses the authored SDR base directly for Ultra HDR JPEGs) and applies it via `IDesktopWallpaper` only to active monitor(s). Your original Windows wallpapers are backed up automatically and restored when you disable a monitor, turn off sync, or exit the app (configurable via **Restore Windows wallpaper on exit**).
-- **Gloam / MHC2 Gamma 2.2 &amp; 2.4 Compensation:** Mathematically cancels out Gloam's hardware LUT on your HDR wallpaper (and HDR tray menu glow strip) in BT.2020 space while keeping Gloam active for Windows SDR apps and UI, and automatically adapts when you move Windows' SDR content brightness slider.
-- **Sharp Image Quality, ICC Gamut &amp; Instant EXIF Auto-Rotation:** Hardware **8x Anisotropic mipmapping** prevents aliasing/shimmering when downscaling 6K-8K HDR photos; embedded ICC `cicp` / `rXYZ` chromaticity (Display P3 / BT.2020) and EXIF orientation are applied automatically; estimated **Peak Nits** and gamut are shown in the tray status.
-- **Zero-Flicker Slideshow &amp; Fullscreen/Borderless Game Pause:** Folder slideshow (`5 / 15 / 30 / 60 min`, shuffle-bag without back-to-back repeats) updates textures in place without flickering, and **automatically pauses both slideshow and background watchdog checks during fullscreen and borderless games**.
-- **Explorer Context Menu &amp; Secure Session IPC:** Optional one-click **"Set as HDR Wallpaper"** right-click entry in Windows Explorer (per-user HKCU, no admin required). Launching with CLI arguments or from Explorer forwards commands to the running tray instance via a per-session, current-user-only Named Pipe.
-- **Self-Healing Attachment (Win 10 &amp; Win 11 22H2 / 23H2 / 24H2 / 25H2):** Supports both classic `WorkerW` and Windows 11 24H2+ Raised Desktop (`Progman` child layering), automatically recovering after display hotplug/TV power cycle, sleep resume, lock screen unlock, Explorer restart, and GPU driver reset (`DXGI_ERROR_DEVICE_REMOVED`).
-
----
-
 ## Download (Releases)
 
 All release binaries are built automatically from source via [GitHub Actions](.github/workflows/release.yml) and published with `SHA256SUMS.txt` on the [**Releases**](../../releases) page:
@@ -93,6 +75,24 @@ All release binaries are built automatically from source via [GitHub Actions](.g
 - **Enable true 10-bit RGB Full output:** Check `Settings -> System -> Display -> Advanced display` and verify **Bit depth: 10-bit**. If your GPU driver defaults to `8-bit with dithering` or `YCbCr 4:2:2` (common on HDMI TVs), switch to **10 bpc / RGB / Full** in **NVIDIA Control Panel** (`Change resolution -> Use NVIDIA color settings`) or **AMD Adrenalin** (`Display -> Color Depth & Pixel Format`) to eliminate subtle sky/gradient banding.
 - **Calibrate your HDR display (Windows 11):** Run Microsoft's official [**Windows HDR Calibration**](https://apps.microsoft.com/detail/9N7F2SM5D1LR) app (also accessible via `Settings -> System -> Display -> HDR -> HDR display calibration`) to create an accurate min/max luminance profile for your monitor or OLED TV.
 - **Fix washed-out Windows SDR desktop in HDR with [Gloam](https://github.com/halideworks/gloam):** Windows renders SDR apps, browsers, and the desktop in HDR mode using a piecewise sRGB curve instead of pure Gamma 2.2, which makes shadows look washed out/grey on OLEDs. [**Gloam**](https://github.com/halideworks/gloam/releases) fixes this via a hardware MHC2 Gamma 2.2 LUT (also keeping Windows HDR Calibration data). When using Gloam, enable **Gamma compensation (Gloam / MHC2) -> Gamma 2.2** in this app's tray menu so your HDR wallpaper shadows are not crushed by Gloam's LUT.
+
+---
+
+## Key Features
+
+- **Optimized 10-bit HDR10 PQ pipeline (with FP16 scRGB &amp; SDR fallbacks):** Renders native `DXGI_FORMAT_R10G10B10A2_UNORM` (`G2084_NONE_P2020`) with triangular PDF dithering (preserving pure `0.0` OLED black without banding) via **Direct3D 11 + DirectComposition**, cutting SwapChain VRAM in half compared to FP16 while automatically falling back to `R16G16B16A16_FLOAT` (`G10_NONE_P709`) if needed. Manually enabled SDR displays receive smooth BT.2390 tone-mapped `B8G8R8A8_UNORM` output instead of clipping.
+- **0% Idle CPU/GPU &amp; Automatic Idle VRAM Trim:** Renders a single static frame only on changes (zero VRR/G-Sync flicker). After 45 seconds of inactivity, decoded source textures and mipmaps are automatically evicted from GPU VRAM while the SwapChain remains active at 0% GPU.
+- **Per-Monitor HDR Wallpapers &amp; Dedicated Dark Setup Window:** Open **Monitors -> Configure per-monitor wallpapers...** to enable/disable individual screens, assign different HDR wallpapers per monitor, and configure per-monitor **Gloam Gamma** and **Fill / Fit (OLED black) / Stretch** scaling. Accurate HDR vs SDR Auto Color Management (ACM) detection prevents Windows 11 ACM SDR monitors from being misidentified as HDR.
+- **OLED Care (Peak Nits Cap + Live Brightness Slider):**
+  - **Live HDR Brightness slider (10% - 150%)** right in the tray menu (`PerMonitorV2` DPI-aware).
+  - **OLED Peak Nits Cap (Unlimited / 1000 / 600 / 400 / 250 nits):** Soft highlight roll-off that tames harsh specular highlights to reduce static OLED burn-in risk without darkening shadows or midtones.
+  - **Fit (OLED)** scaling mode displays mismatched aspect ratios uncropped with pure `0.0` black bars (turned-off OLED pixels).
+- **Automatic Mica / Acrylic Taskbar Blur Sync (with Configurable Restore on Exit):** Renders a GPU ITU-R BT.2390 tone-mapped SDR backdrop asynchronously (or uses the authored SDR base directly for Ultra HDR JPEGs) and applies it via `IDesktopWallpaper` only to active monitor(s). Your original Windows wallpapers are backed up automatically and restored when you disable a monitor, turn off sync, or exit the app (configurable via **Restore Windows wallpaper on exit**).
+- **Gloam / MHC2 Gamma 2.2 &amp; 2.4 Compensation:** Mathematically cancels out Gloam's hardware LUT on your HDR wallpaper (and HDR tray menu glow strip) in BT.2020 space while keeping Gloam active for Windows SDR apps and UI, and automatically adapts when you move Windows' SDR content brightness slider.
+- **Sharp Image Quality, ICC Gamut &amp; Instant EXIF Auto-Rotation:** Hardware **8x Anisotropic mipmapping** prevents aliasing/shimmering when downscaling 6K-8K HDR photos; embedded ICC `cicp` / `rXYZ` chromaticity (Display P3 / BT.2020) and EXIF orientation are applied automatically; estimated **Peak Nits** and gamut are shown in the tray status.
+- **Zero-Flicker Slideshow &amp; Fullscreen/Borderless Game Pause:** Folder slideshow (`5 / 15 / 30 / 60 min`, shuffle-bag without back-to-back repeats) updates textures in place without flickering, and **automatically pauses both slideshow and background watchdog checks during fullscreen and borderless games**.
+- **Explorer Context Menu &amp; Secure Session IPC:** Optional one-click **"Set as HDR Wallpaper"** right-click entry in Windows Explorer (per-user HKCU, no admin required). Launching with CLI arguments or from Explorer forwards commands to the running tray instance via a per-session, current-user-only Named Pipe.
+- **Self-Healing Attachment (Win 10 &amp; Win 11 22H2 / 23H2 / 24H2 / 25H2):** Supports both classic `WorkerW` and Windows 11 24H2+ Raised Desktop (`Progman` child layering), automatically recovering after display hotplug/TV power cycle, sleep resume, lock screen unlock, Explorer restart, and GPU driver reset (`DXGI_ERROR_DEVICE_REMOVED`).
 
 ---
 
