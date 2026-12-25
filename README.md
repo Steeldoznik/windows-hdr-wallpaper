@@ -76,13 +76,13 @@ All release binaries are built automatically from source via [GitHub Actions](.g
 
 | Build | File | Requirements |
 | :--- | :--- | :--- |
-| **Standalone x64 (Recommended)** | `HdrJxrWallpaper-win-x64-standalone.exe` (~70 MB) | **None** - download and run on clean 64-bit Windows 10 / 11 |
-| **Lightweight x64 (.NET 8)** | `HdrJxrWallpaper-win-x64-net8.exe` (~2.5 MB) | Requires [.NET 8.0 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) |
-| **Lightweight ARM64 (.NET 8)** | `HdrJxrWallpaper-win-arm64-net8.exe` (~2.5 MB) | Windows 11 ARM64 + .NET 8.0 Desktop Runtime |
+| **Standalone x64 (Recommended)** | `WindowsHdrWallpaper-win-x64-standalone.exe` (~70 MB) | **None** - download and run on clean 64-bit Windows 10 / 11 |
+| **Lightweight x64 (.NET 8)** | `WindowsHdrWallpaper-win-x64-net8.exe` (~2.5 MB) | Requires [.NET 8.0 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) |
+| **Lightweight ARM64 (.NET 8)** | `WindowsHdrWallpaper-win-arm64-net8.exe` (~2.5 MB) | Windows 11 ARM64 + .NET 8.0 Desktop Runtime |
 
 ### Quick Start
 1. Turn on **Use HDR** in `Settings -> System -> Display -> HDR`.
-2. Download and run `HdrJxrWallpaper-win-x64-standalone.exe` (or the lightweight `.NET 8` build).
+2. Download and run `WindowsHdrWallpaper-win-x64-standalone.exe` (or the lightweight `.NET 8` build).
 3. On first run, pick an HDR image from the file dialog.
 4. Right-click the **HDR** icon in the system tray to:
    - Open **Monitors -> Configure per-monitor wallpapers...** for multi-monitor setups,
@@ -137,21 +137,21 @@ Running any command below while `HdrJxrWallpaper` is already in the tray forward
 
 ```powershell
 # Launch with saved config (or open file picker on first run)
-.\HdrJxrWallpaper.exe
+.\WindowsHdrWallpaper.exe
 
 # Apply on all HDR monitors with Gloam Gamma 2.2 compensation and 400-nit OLED peak cap
-.\HdrJxrWallpaper.exe "C:\path\to\photo.jxr" --all-hdr --gamma-comp 2.2 --peak-cap 400
+.\WindowsHdrWallpaper.exe "C:\path\to\photo.jxr" --all-hdr --gamma-comp 2.2 --peak-cap 400
 
 # Assign different HDR wallpapers to individual monitors without affecting others
-.\HdrJxrWallpaper.exe --set-monitor "OLED TV" "C:\path\to\tv_hdr.jxr"
-.\HdrJxrWallpaper.exe --set-monitor "G24H2" "C:\path\to\desk_hdr.png"
+.\WindowsHdrWallpaper.exe --set-monitor "OLED TV" "C:\path\to\tv_hdr.jxr"
+.\WindowsHdrWallpaper.exe --set-monitor "G24H2" "C:\path\to\desk_hdr.png"
 
 # Target a single monitor with Fit (OLED black letterbox) scaling
-.\HdrJxrWallpaper.exe "C:\path\to\photo.png" --monitor "OLED TV" --scale fit
+.\WindowsHdrWallpaper.exe "C:\path\to\photo.png" --monitor "OLED TV" --scale fit
 
 # Adjust exposure or advance slideshow from a hotkey or script
-.\HdrJxrWallpaper.exe --exposure 0.85
-.\HdrJxrWallpaper.exe --next
+.\WindowsHdrWallpaper.exe --exposure 0.85
+.\WindowsHdrWallpaper.exe --next
 ```
 
 Configuration, original wallpaper backups, and rotating logs (`app.log` / `app.prev.log`) are stored in `%APPDATA%\HdrJxrWallpaper\`.

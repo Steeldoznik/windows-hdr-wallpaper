@@ -2,7 +2,10 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
-    <Version>1.2.1</Version>
+    <AssemblyName>WindowsHdrWallpaper</AssemblyName>
+    <RootNamespace>HdrJxrWallpaper</RootNamespace>
+    <Product>Windows HDR Wallpaper</Product>
+    <Version>1.2.2</Version>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>app.ico</ApplicationIcon>

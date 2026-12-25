@@ -368,7 +368,7 @@ internal static class Program
             {
                 if (File.Exists(LogPath))
                     File.Copy(LogPath, PrevLogPath, overwrite: true);
-                File.WriteAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] HdrJxrWallpaper v1.2.1 started{Environment.NewLine}");
+                File.WriteAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] WindowsHdrWallpaper v1.2.2 started{Environment.NewLine}");
             }
             catch { }
         }

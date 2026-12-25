@@ -47,9 +47,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/release | Out-Null
-          Copy-Item dist/standalone/HdrJxrWallpaper.exe dist/release/HdrJxrWallpaper-win-x64-standalone.exe
-          Copy-Item dist/net8-x64/HdrJxrWallpaper.exe dist/release/HdrJxrWallpaper-win-x64-net8.exe
-          Copy-Item dist/net8-arm64/HdrJxrWallpaper.exe dist/release/HdrJxrWallpaper-win-arm64-net8.exe
+          Copy-Item dist/standalone/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-x64-standalone.exe
+          Copy-Item dist/net8-x64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-x64-net8.exe
+          Copy-Item dist/net8-arm64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-arm64-net8.exe
           Get-ChildItem dist/release/*.exe | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
@@ -58,7 +58,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: HdrJxrWallpaper-release
+          name: WindowsHdrWallpaper-release
           path: dist/release/*
 
       - name: Create GitHub Release
