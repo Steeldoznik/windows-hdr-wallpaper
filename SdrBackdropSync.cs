@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
-using Vortice.D3DCompiler;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -12,193 +15,44 @@ using Vortice.Mathematics;
 
 namespace HdrJxrWallpaper;
 
+internal readonly record struct BackdropSyncItem(
+    MonitorTarget Monitor,
+    LoadedHdrImage Image,
+    float Exposure,
+    float PeakNitsCap,
+    string ScaleMode,
+    string OutputPngPath);
+
 internal static class SdrBackdropSync
 {
-    private const string ToneMapShaderSource = @"
-cbuffer Params : register(b0) {
-    float exposure;
-    float transferMode;   // 0=LinearScRgb, 1=sRGB, 2=PQ, 3=HLG, 4=UltraHDR
-    float primariesMode;  // 0=BT.709, 1=BT.2020, 2=DisplayP3
-    float ultraHdrBaseScRgb;
-    float gmMin;
-    float gmMax;
-    float gmGamma;
-    float gmOffsetSdr;
-    float gmOffsetHdr;
-    float gmWeight;
-    float2 pad;
-};
-
-struct VSOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-VSOut VSMain(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 p = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    o.uv = p;
-    return o;
-}
-
-Texture2D<float4> srcTex  : register(t0);
-Texture2D<float4> gainTex : register(t1);
-SamplerState linSamp      : register(s0);
-
-float3 SrgbToLinear(float3 s) {
-    float3 lo = s / 12.92;
-    float3 hi = pow(max((s + 0.055) / 1.055, 0.0), 2.4);
-    return lerp(hi, lo, step(s, 0.04045));
-}
-
-float3 LinearToSrgb(float3 c) {
-    c = saturate(c);
-    float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
-    return lerp(hi, lo, step(c, 0.0031308));
-}
-
-float LinearToPQScalar(float nits) {
-    float y = clamp(nits / 10000.0, 0.0, 1.0);
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float ym1 = pow(y, m1);
-    return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
-}
-
-float PQToLinearNits(float pq) {
-    float p = clamp(pq, 0.0, 1.0);
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float pm2 = pow(p, 1.0 / m2);
-    float num = max(0.0, pm2 - c1);
-    float den = max(1e-6, c2 - c3 * pm2);
-    return 10000.0 * pow(num / den, 1.0 / m1);
-}
-
-float3 PqToScRgb(float3 pq) {
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float3 p = pow(max(pq, 0.0), 1.0 / m2);
-    float3 num = max(p - c1, 0.0);
-    float3 den = max(c2 - c3 * p, 1e-6);
-    return pow(num / den, 1.0 / m1) * 125.0;
-}
-
-float3 HlgToScRgb(float3 hlg, float pMode) {
-    const float a = 0.17883277;
-    const float b = 0.28466892;
-    const float c = 0.55991073;
-    float3 lo = (hlg * hlg) / 3.0;
-    float3 hi = (exp((hlg - c) / a) + b) / 12.0;
-    float3 scene = lerp(hi, lo, step(hlg, 0.5));
-    float3 lumaCoeff = (pMode > 0.5 && pMode < 1.5)
-        ? float3(0.2627, 0.6780, 0.0593)
-        : float3(0.2126, 0.7152, 0.0722);
-    float Ys = max(dot(scene, lumaCoeff), 1e-6);
-    return scene * pow(Ys, 0.2) * 12.5;
-}
-
-static const float3x3 BT2020_TO_BT709 = float3x3(
-     1.6604910, -0.5876411, -0.0728499,
-    -0.1245505,  1.1328999, -0.0083494,
-    -0.0181508, -0.1005789,  1.1187297
-);
-
-static const float3x3 P3_TO_BT709 = float3x3(
-     1.2249401, -0.2249401,  0.0000000,
-    -0.0420569,  1.0420569,  0.0000000,
-    -0.0196376, -0.0786361,  1.0982737
-);
-
-// ITU-R BT.2390 EETF on maxRGB for natural, unclipped SDR taskbar backdrop
-float BT2390(float nits) {
-    const float srcMax = 1200.0;
-    const float dstMax = 180.0;
-    float pqSrcMax = LinearToPQScalar(srcMax);
-    float E1 = LinearToPQScalar(nits) / pqSrcMax;
-    float maxLum = LinearToPQScalar(dstMax) / pqSrcMax;
-    float KS = max(0.0, 1.5 * maxLum - 0.5);
-    float E2 = E1;
-    if (E1 >= KS) {
-        float t = (E1 - KS) / max(1e-6, 1.0 - KS);
-        float t2 = t * t;
-        float t3 = t2 * t;
-        E2 = (2.0 * t3 - 3.0 * t2 + 1.0) * KS
-           + (t3 - 2.0 * t2 + t) * (1.0 - KS)
-           + (-2.0 * t3 + 3.0 * t2) * maxLum;
-    }
-    return saturate(PQToLinearNits(E2 * pqSrcMax) / dstMax);
-}
-
-float4 PSMain(VSOut i) : SV_Target {
-    float3 raw = srcTex.Sample(linSamp, i.uv).rgb;
-    float3 c;
-
-    if (transferMode < 0.5) {
-        c = raw;
-    } else if (transferMode < 1.5) {
-        // Already SDR sRGB -> pass directly with exposure
-        return float4(LinearToSrgb(SrgbToLinear(saturate(raw)) * exposure), 1.0);
-    } else if (transferMode < 2.5) {
-        c = PqToScRgb(saturate(raw));
-    } else if (transferMode < 3.5) {
-        c = HlgToScRgb(saturate(raw), primariesMode);
-    } else {
-        float3 sdrLin = SrgbToLinear(saturate(raw));
-        float3 gVal = saturate(gainTex.Sample(linSamp, i.uv).rgb);
-        float3 logBoost = lerp(gmMin, gmMax, pow(max(gVal, 0.0), 1.0 / max(gmGamma, 0.01)));
-        float3 hdrLin = (sdrLin + gmOffsetSdr) * exp2(logBoost * gmWeight) - gmOffsetHdr;
-        c = max(hdrLin, 0.0) * ultraHdrBaseScRgb;
-    }
-
-    if (primariesMode > 0.5 && primariesMode < 1.5) {
-        c = mul(BT2020_TO_BT709, c);
-    } else if (primariesMode >= 1.5) {
-        c = mul(P3_TO_BT709, c);
-    }
-
-    c *= exposure;
-
-    float Y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if (Y <= 1e-6) {
-        return float4(0, 0, 0, 1);
-    }
-
-    // Luminance-preserving gamut map for negative wide-gamut excursions
-    float minC = min(c.r, min(c.g, c.b));
-    if (minC < 0.0) {
-        float t = Y / (Y - minC);
-        c = Y + t * (c - Y);
-    }
-
-    float M = max(c.r, max(c.g, c.b));
-    float mOut = BT2390(M * 80.0);
-    c *= (mOut / max(1e-6, M));
-
-    return float4(LinearToSrgb(c), 1.0);
-}
-";
-
     [StructLayout(LayoutKind.Sequential)]
     private struct ToneMapParams
     {
+        public float UvScaleX, UvScaleY;
+        public float UvOffsetX, UvOffsetY;
         public float Exposure;
         public float TransferMode;
         public float PrimariesMode;
         public float UltraHdrBaseScRgb;
-        public float GmMin, GmMax, GmGamma, GmOffsetSdr, GmOffsetHdr, GmWeight;
-        public float Pad0, Pad1;
+        public float GmWeight;
+        public float GmBaseIsHdr;
+        public float PeakNitsCap;
+        public float Pad0;
+        public Vector4 GmMin;
+        public Vector4 GmMax;
+        public Vector4 GmGamma;
+        public Vector4 GmOffsetSdr;
+        public Vector4 GmOffsetHdr;
+    }
+
+    private sealed class CapturedBackdrop
+    {
+        public Rectangle MonitorRect;
+        public string OutputPngPath = "";
+        public int OutW;
+        public int OutH;
+        public int RowBytes;
+        public IntPtr NativePixels;
     }
 
     [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -219,156 +73,453 @@ float4 PSMain(VSOut i) : SV_Target {
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }
 
-    public static void SyncForMonitors(
-        ID3D11Device device,
-        ID3D11DeviceContext ctx,
-        ID3D11SamplerState sampler,
-        LoadedHdrImage img,
-        float exposure,
-        List<MonitorTarget> targetMonitors,
-        string outputPngPath)
+    private static ID3D11Device? _cachedDevice;
+    private static ID3D11VertexShader? _cachedVs;
+    private static ID3D11PixelShader? _cachedPs;
+    private static ID3D11Buffer? _cachedCb;
+    private static int _syncGeneration;
+
+    private static string BackupFilePath => Path.Combine(Program.GetAppDataDir(), "backdrop_backup.json");
+
+    public static void DisposeCache()
     {
-        if (targetMonitors.Count == 0) return;
+        _cachedCb?.Dispose(); _cachedCb = null;
+        _cachedPs?.Dispose(); _cachedPs = null;
+        _cachedVs?.Dispose(); _cachedVs = null;
+        _cachedDevice = null;
+    }
 
-        // Render clean BT.2390 tone-mapped SDR backdrop on GPU (max 1920px wide for instant speed + crisp taskbar blur)
-        int outW = Math.Min(img.Width, 1920);
-        int outH = Math.Max(1, (int)Math.Round(outW * (double)img.Height / img.Width));
+    private static void EnsureShaders(ID3D11Device device)
+    {
+        if (ReferenceEquals(_cachedDevice, device) && _cachedVs != null && _cachedPs != null && _cachedCb != null)
+            return;
 
-        Compiler.Compile(ToneMapShaderSource, "VSMain", "tonemap.hlsl", "vs_5_0", out var vsBlob, out var err).CheckError();
-        err?.Dispose();
-        Compiler.Compile(ToneMapShaderSource, "PSMain", "tonemap.hlsl", "ps_5_0", out var psBlob, out err).CheckError();
-        err?.Dispose();
-
-        using var vs = device.CreateVertexShader(vsBlob.AsSpan());
-        using var ps = device.CreatePixelShader(psBlob.AsSpan());
-        vsBlob.Dispose();
-        psBlob.Dispose();
-
-        using var rtTex = device.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)outW,
-            Height = (uint)outH,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.RenderTarget
-        });
-        using var rtv = device.CreateRenderTargetView(rtTex);
-
-        using var staging = device.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)outW,
-            Height = (uint)outH,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Staging,
-            CPUAccessFlags = CpuAccessFlags.Read
-        });
-
-        float gmMin = 0f, gmMax = 1f, gmGamma = 1f, gmOffSdr = 1f / 64f, gmOffHdr = 1f / 64f, gmWeight = 1f;
-        if (img.Transfer == TransferFunction.UltraHdrGainMap && img.GainMapParams != null)
-        {
-            gmMin = img.GainMapParams.GainMapMin;
-            gmMax = img.GainMapParams.GainMapMax;
-            gmGamma = img.GainMapParams.Gamma;
-            gmOffSdr = img.GainMapParams.OffsetSdr;
-            gmOffHdr = img.GainMapParams.OffsetHdr;
-        }
-
-        var tp = new ToneMapParams
-        {
-            Exposure = exposure,
-            TransferMode = (float)(int)img.Transfer,
-            PrimariesMode = (float)(int)img.Primaries,
-            UltraHdrBaseScRgb = 203.0f / 80.0f,
-            GmMin = gmMin,
-            GmMax = gmMax,
-            GmGamma = gmGamma,
-            GmOffsetSdr = gmOffSdr,
-            GmOffsetHdr = gmOffHdr,
-            GmWeight = gmWeight
-        };
-
-        using var cb = device.CreateBuffer(new BufferDescription(
+        DisposeCache();
+        _cachedVs = device.CreateVertexShader(CompiledShaders.ToneMapVS);
+        _cachedPs = device.CreatePixelShader(CompiledShaders.ToneMapPS);
+        _cachedCb = device.CreateBuffer(new BufferDescription(
             (uint)Marshal.SizeOf<ToneMapParams>(),
             BindFlags.ConstantBuffer,
             ResourceUsage.Dynamic,
             CpuAccessFlags.Write));
-        var mappedCb = ctx.Map(cb, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
-        Marshal.StructureToPtr(tp, mappedCb.DataPointer, false);
-        ctx.Unmap(cb, 0);
+        _cachedDevice = device;
+    }
 
-        ctx.OMSetRenderTargets(rtv);
-        ctx.RSSetViewport(new Viewport(0, 0, outW, outH, 0f, 1f));
-        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-        ctx.IASetInputLayout(null);
-        ctx.VSSetShader(vs);
-        ctx.PSSetShader(ps);
-        ctx.PSSetConstantBuffer(0, cb);
-        ctx.PSSetShaderResource(0, img.MainSrv);
-        ctx.PSSetShaderResource(1, img.GainMapSrv ?? img.MainSrv);
-        ctx.PSSetSampler(0, sampler);
-        ctx.Draw(3, 0);
-        ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
+    public static unsafe void SyncBatchAsync(
+        ID3D11Device device,
+        ID3D11DeviceContext ctx,
+        ID3D11SamplerState sampler,
+        List<BackdropSyncItem> items,
+        Action<Action> invokeOnUiThread)
+    {
+        if (items.Count == 0) return;
 
-        ctx.CopyResource(staging, rtTex);
+        int gen = Interlocked.Increment(ref _syncGeneration);
+        EnsureShaders(device);
 
-        // Save PNG to AppData (alternate filename so Windows IDesktopWallpaper never ignores same-path update!)
-        var mapped = ctx.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        var captured = new List<CapturedBackdrop>(items.Count);
         try
         {
-            using var bmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
-            var bd = bmp.LockBits(new Rectangle(0, 0, outW, outH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            foreach (var item in items)
+            {
+                var mon = item.Monitor;
+                var img = item.Image;
+                int outW = Math.Min(mon.Bounds.Width, 1920);
+                int outH = Math.Max(1, (int)Math.Round(outW * (double)mon.Bounds.Height / Math.Max(1, mon.Bounds.Width)));
+
+                ComputeUvTransform(img.Width, img.Height, outW, outH, item.ScaleMode,
+                    out float uvScaleX, out float uvScaleY, out float uvOffsetX, out float uvOffsetY);
+
+                using var rtTex = device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)outW,
+                    Height = (uint)outH,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.RenderTarget
+                });
+                using var rtv = device.CreateRenderTargetView(rtTex);
+
+                using var staging = device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)outW,
+                    Height = (uint)outH,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Staging,
+                    CPUAccessFlags = CpuAccessFlags.Read
+                });
+
+                Vector4 gmMin = Vector4.Zero, gmMax = Vector4.One, gmGamma = Vector4.One;
+                Vector4 gmOffSdr = new(1f / 64f), gmOffHdr = new(1f / 64f);
+                float gmBaseIsHdr = 0f;
+                if (img.Transfer == TransferFunction.UltraHdrGainMap && img.GainMapParams != null)
+                {
+                    var g = img.GainMapParams;
+                    gmMin = new Vector4(g.GainMapMin, 0f);
+                    gmMax = new Vector4(g.GainMapMax, 0f);
+                    gmGamma = new Vector4(g.Gamma, 1f);
+                    gmOffSdr = new Vector4(g.OffsetSdr, 0f);
+                    gmOffHdr = new Vector4(g.OffsetHdr, 0f);
+                    gmBaseIsHdr = g.BaseRenditionIsHdr ? 1f : 0f;
+                }
+
+                var tp = new ToneMapParams
+                {
+                    UvScaleX = uvScaleX,
+                    UvScaleY = uvScaleY,
+                    UvOffsetX = uvOffsetX,
+                    UvOffsetY = uvOffsetY,
+                    Exposure = item.Exposure,
+                    TransferMode = (float)(int)img.Transfer,
+                    PrimariesMode = (float)(int)img.Primaries,
+                    UltraHdrBaseScRgb = 203.0f / 80.0f,
+                    GmWeight = 1.0f,
+                    GmBaseIsHdr = gmBaseIsHdr,
+                    PeakNitsCap = item.PeakNitsCap,
+                    GmMin = gmMin,
+                    GmMax = gmMax,
+                    GmGamma = gmGamma,
+                    GmOffsetSdr = gmOffSdr,
+                    GmOffsetHdr = gmOffHdr
+                };
+
+                var mappedCb = ctx.Map(_cachedCb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+                Marshal.StructureToPtr(tp, mappedCb.DataPointer, false);
+                ctx.Unmap(_cachedCb!, 0);
+
+                ctx.OMSetRenderTargets(rtv);
+                ctx.RSSetViewport(new Viewport(0, 0, outW, outH, 0f, 1f));
+                ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                ctx.IASetInputLayout(null);
+                ctx.VSSetShader(_cachedVs!);
+                ctx.VSSetConstantBuffer(0, _cachedCb!);
+                ctx.PSSetShader(_cachedPs!);
+                ctx.PSSetConstantBuffer(0, _cachedCb!);
+                ctx.PSSetShaderResource(0, img.MainSrv);
+                ctx.PSSetShaderResource(1, img.GainMapSrv ?? img.MainSrv);
+                ctx.PSSetSampler(0, sampler);
+                ctx.Draw(3, 0);
+                ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
+
+                ctx.CopyResource(staging, rtTex);
+
+                int rowBytes = outW * 4;
+                nuint totalBytes = (nuint)rowBytes * (nuint)outH;
+                IntPtr nativePixels = (IntPtr)NativeMemory.Alloc(totalBytes);
+                var mapped = ctx.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    byte* dstBase = (byte*)nativePixels;
+                    byte* srcBase = (byte*)mapped.DataPointer;
+                    int srcPitch = (int)mapped.RowPitch;
+                    for (int y = 0; y < outH; y++)
+                    {
+                        Buffer.MemoryCopy(srcBase + (long)y * srcPitch, dstBase + (long)y * rowBytes, rowBytes, rowBytes);
+                    }
+                }
+                catch
+                {
+                    NativeMemory.Free((void*)nativePixels);
+                    throw;
+                }
+                finally
+                {
+                    ctx.Unmap(staging, 0);
+                }
+
+                captured.Add(new CapturedBackdrop
+                {
+                    MonitorRect = mon.Bounds,
+                    OutputPngPath = item.OutputPngPath,
+                    OutW = outW,
+                    OutH = outH,
+                    RowBytes = rowBytes,
+                    NativePixels = nativePixels
+                });
+            }
+        }
+        catch
+        {
+            foreach (var c in captured)
+                NativeMemory.Free((void*)c.NativePixels);
+            throw;
+        }
+
+        Task.Run(() =>
+        {
             try
             {
-                int rowBytes = outW * 4;
-                byte[] rowBuf = new byte[rowBytes];
-                for (int y = 0; y < outH; y++)
+                if (Volatile.Read(ref _syncGeneration) != gen) return;
+
+                var applyList = new List<(Rectangle rect, string path)>(captured.Count);
+                foreach (var c in captured)
                 {
-                    IntPtr srcRow = IntPtr.Add(mapped.DataPointer, y * (int)mapped.RowPitch);
-                    IntPtr dstRow = IntPtr.Add(bd.Scan0, y * bd.Stride);
-                    Marshal.Copy(srcRow, rowBuf, 0, rowBytes);
-                    Marshal.Copy(rowBuf, 0, dstRow, rowBytes);
+                    if (Volatile.Read(ref _syncGeneration) != gen) return;
+                    SaveNativePixelsToPng(c.NativePixels, c.OutW, c.OutH, c.RowBytes, c.OutputPngPath);
+                    applyList.Add((c.MonitorRect, c.OutputPngPath));
                 }
+
+                if (Volatile.Read(ref _syncGeneration) != gen) return;
+
+                invokeOnUiThread(() =>
+                {
+                    if (Volatile.Read(ref _syncGeneration) != gen) return;
+                    ApplyBackdropsOnSta(applyList);
+                });
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"SDR backdrop encode warning: {ex.Message}");
             }
             finally
             {
-                bmp.UnlockBits(bd);
+                foreach (var c in captured)
+                    NativeMemory.Free((void*)c.NativePixels);
             }
-            bmp.Save(outputPngPath, ImageFormat.Png);
+        });
+    }
+
+    private static unsafe void SaveNativePixelsToPng(IntPtr nativePixels, int outW, int outH, int rowBytes, string outputPngPath)
+    {
+        using var bmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+        var bd = bmp.LockBits(new Rectangle(0, 0, outW, outH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            byte* srcBase = (byte*)nativePixels;
+            byte* dstBase = (byte*)bd.Scan0;
+            for (int y = 0; y < outH; y++)
+            {
+                Buffer.MemoryCopy(srcBase + (long)y * rowBytes, dstBase + (long)y * bd.Stride, rowBytes, rowBytes);
+            }
         }
         finally
         {
-            ctx.Unmap(staging, 0);
+            bmp.UnlockBits(bd);
         }
+        bmp.Save(outputPngPath, ImageFormat.Png);
+    }
 
-        // Apply per-monitor via IDesktopWallpaper ONLY to the active HDR target monitor(s)
-        var dw = (IDesktopWallpaper)new DesktopWallpaperClass();
-        uint count = dw.GetMonitorDevicePathCount();
-        int applied = 0;
-        for (uint i = 0; i < count; i++)
+    private static void ApplyBackdropsOnSta(List<(Rectangle rect, string path)> applyList)
+    {
+        object? comObj = null;
+        try
         {
-            string id = dw.GetMonitorDevicePathAt(i);
-            try
+            comObj = new DesktopWallpaperClass();
+            var dw = (IDesktopWallpaper)comObj;
+            var backup = LoadBackupMap();
+            bool backupDirty = false;
+            string appDir = Program.GetAppDataDir();
+
+            uint count = dw.GetMonitorDevicePathCount();
+            int applied = 0;
+            for (uint i = 0; i < count; i++)
             {
-                dw.GetMonitorRECT(id, out var r);
-                var monRect = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
-                foreach (var target in targetMonitors)
+                string id = dw.GetMonitorDevicePathAt(i);
+                try
                 {
-                    if (target.Bounds == monRect)
+                    dw.GetMonitorRECT(id, out var r);
+                    var monRect = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+                    foreach (var (rect, path) in applyList)
                     {
-                        dw.SetWallpaper(id, outputPngPath);
-                        applied++;
-                        break;
+                        if (rect == monRect)
+                        {
+                            if (!backup.ContainsKey(id))
+                            {
+                                try
+                                {
+                                    string current = dw.GetWallpaper(id);
+                                    if (!string.IsNullOrWhiteSpace(current)
+                                        && !current.StartsWith(appDir, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        backup[id] = current;
+                                        backupDirty = true;
+                                    }
+                                }
+                                catch { }
+                            }
+
+                            dw.SetWallpaper(id, path);
+                            applied++;
+                            break;
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
+
+            if (backupDirty)
+                SaveBackupMap(backup);
+
+            Program.Log($"SDR Mica/Acrylic backdrop synced to {applied} monitor(s)");
         }
-        Program.Log($"SDR Mica/Acrylic backdrop synced ({outW}x{outH}) to {applied} monitor(s)");
+        catch (Exception ex)
+        {
+            Program.Log($"SDR backdrop apply warning: {ex.Message}");
+        }
+        finally
+        {
+            if (comObj != null)
+                Marshal.ReleaseComObject(comObj);
+        }
+    }
+
+    // Automatically restores original Windows wallpaper on any monitor that was previously synced
+    // by HdrJxrWallpaper but is no longer an active target monitor (e.g. user disabled Lenovo / switched to solo TV).
+    public static void RestoreInactiveMonitors(HashSet<Rectangle> activeTargetRects)
+    {
+        var backup = LoadBackupMap();
+        if (backup.Count == 0) return;
+
+        object? comObj = null;
+        try
+        {
+            comObj = new DesktopWallpaperClass();
+            var dw = (IDesktopWallpaper)comObj;
+            var toRemove = new List<string>();
+            int restored = 0;
+
+            uint count = dw.GetMonitorDevicePathCount();
+            for (uint i = 0; i < count; i++)
+            {
+                string id = dw.GetMonitorDevicePathAt(i);
+                if (!backup.TryGetValue(id, out string? origPath))
+                    continue;
+
+                try
+                {
+                    dw.GetMonitorRECT(id, out var r);
+                    var monRect = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+                    if (!activeTargetRects.Contains(monRect))
+                    {
+                        if (!string.IsNullOrWhiteSpace(origPath) && File.Exists(origPath))
+                        {
+                            dw.SetWallpaper(id, origPath);
+                            restored++;
+                        }
+                        toRemove.Add(id);
+                    }
+                }
+                catch { }
+            }
+
+            if (toRemove.Count > 0)
+            {
+                foreach (var id in toRemove)
+                    backup.Remove(id);
+                SaveBackupMap(backup);
+                if (restored > 0)
+                    Program.Log($"Restored original Windows wallpaper on {restored} inactive monitor(s)");
+            }
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Restore inactive wallpaper warning: {ex.Message}");
+        }
+        finally
+        {
+            if (comObj != null)
+                Marshal.ReleaseComObject(comObj);
+        }
+    }
+
+    public static void RestoreOriginalBackdrops()
+    {
+        var backup = LoadBackupMap();
+        if (backup.Count == 0) return;
+
+        object? comObj = null;
+        try
+        {
+            comObj = new DesktopWallpaperClass();
+            var dw = (IDesktopWallpaper)comObj;
+            int restored = 0;
+            foreach (var kv in backup)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Value) && File.Exists(kv.Value))
+                {
+                    try
+                    {
+                        dw.SetWallpaper(kv.Key, kv.Value);
+                        restored++;
+                    }
+                    catch { }
+                }
+            }
+            if (restored > 0)
+                Program.Log($"Restored original Windows wallpaper on {restored} monitor(s)");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Restore wallpaper warning: {ex.Message}");
+        }
+        finally
+        {
+            if (comObj != null)
+                Marshal.ReleaseComObject(comObj);
+        }
+    }
+
+    private static Dictionary<string, string> LoadBackupMap()
+    {
+        try
+        {
+            if (File.Exists(BackupFilePath))
+            {
+                var d = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(BackupFilePath));
+                if (d != null) return d;
+            }
+        }
+        catch { }
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static void SaveBackupMap(Dictionary<string, string> map)
+    {
+        try
+        {
+            File.WriteAllText(BackupFilePath, JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    internal static void ComputeUvTransform(
+        int imgW, int imgH, float dstW, float dstH, string scaleMode,
+        out float uvScaleX, out float uvScaleY, out float uvOffsetX, out float uvOffsetY)
+    {
+        uvScaleX = 1.0f;
+        uvScaleY = 1.0f;
+        float imgAspect = (float)Math.Max(1, imgW) / Math.Max(1, imgH);
+        float dstAspect = Math.Max(1f, dstW) / Math.Max(1f, dstH);
+
+        if (string.Equals(scaleMode, "Stretch", StringComparison.OrdinalIgnoreCase))
+        {
+            uvOffsetX = 0f;
+            uvOffsetY = 0f;
+            return;
+        }
+
+        if (string.Equals(scaleMode, "Fit", StringComparison.OrdinalIgnoreCase))
+        {
+            if (imgAspect > dstAspect)
+                uvScaleY = imgAspect / dstAspect;
+            else
+                uvScaleX = dstAspect / imgAspect;
+        }
+        else
+        {
+            if (imgAspect > dstAspect)
+                uvScaleX = dstAspect / imgAspect;
+            else
+                uvScaleY = imgAspect / dstAspect;
+        }
+
+        uvOffsetX = (1.0f - uvScaleX) * 0.5f;
+        uvOffsetY = (1.0f - uvScaleY) * 0.5f;
     }
 }

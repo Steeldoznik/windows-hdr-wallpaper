@@ -29,13 +29,31 @@ internal static class Strings
     public static string Every30Min => IsRu ? "Каждые 30 мин" : "Every 30 min";
     public static string Every60Min => IsRu ? "Каждый час" : "Every 1 hour";
     public static string Shuffle => IsRu ? "Перемешивать" : "Shuffle";
+    public static string PauseInFullscreen => IsRu ? "Пауза в полноэкранных играх" : "Pause during fullscreen games";
 
-    public static string BrightnessMenu => IsRu ? "Яркость HDR" : "HDR Brightness";
+    public static string BrightnessMenu => IsRu ? "Яркость и OLED-защита" : "Brightness && OLED Care";
     public static string BrightnessLabel => IsRu ? "Яркость / Exposure" : "Brightness / Exposure";
-    public static string ResetBrightness => IsRu ? "Сбросить (100%)" : "Reset (100%)";
+    public static string ResetBrightness => IsRu ? "Сбросить яркость (100%)" : "Reset brightness (100%)";
+    public static string PeakCapHeader => IsRu ? "Лимит пиков (OLED roll-off):" : "Peak Nits Cap (OLED roll-off):";
+    public static string PeakCapOff => IsRu ? "Без ограничений (нативный HDR)" : "Unlimited (native HDR)";
 
-    public static string MonitorMenu => IsRu ? "Монитор" : "Monitor";
-    public static string AllHdrMonitors => IsRu ? "Все HDR-мониторы (--all-hdr)" : "All HDR monitors (--all-hdr)";
+    public static string ScaleModeMenu => IsRu ? "Масштабирование" : "Scale mode";
+    public static string ScaleFill => IsRu ? "Заполнение (Fill / кроп)" : "Fill (center crop)";
+    public static string ScaleFit => IsRu ? "Вписать целиком (Fit / OLED черный)" : "Fit (letterbox, OLED black)";
+    public static string ScaleStretch => IsRu ? "Растянуть (Stretch)" : "Stretch";
+
+    public static string MonitorMenu => IsRu ? "Мониторы" : "Monitors";
+    public static string ManageMonitors => IsRu ? "Настроить обои по мониторам..." : "Configure per-monitor wallpapers...";
+    public static string AllHdrMonitors => IsRu ? "Все HDR-мониторы" : "All HDR monitors";
+    public static string MonitorsWindowTitle => IsRu ? "Настройка мониторов" : "Per-Monitor HDR Setup";
+    public static string MonitorPickShort => IsRu ? "Выбрать..." : "Choose...";
+    public static string MonitorResetShort => IsRu ? "Сбросить" : "Reset";
+    public static string MonitorUsingWindowsWallpaper => IsRu ? "Обычные обои Windows (выкл)" : "System Windows wallpaper (off)";
+    public static string GlobalWallpaperPrefix => IsRu ? "Общие" : "Global";
+    public static string GlobalShort => IsRu ? "Общие" : "Global";
+    public static string GammaOffShort => IsRu ? "Выкл" : "Off";
+    public static string ScaleShort => IsRu ? "Масштаб" : "Scale";
+    public static string CustomWallpaperTag => IsRu ? "свои" : "custom";
     public static string GammaMenu => IsRu ? "Компенсация гаммы (Gloam / MHC2)" : "Gamma compensation (Gloam / MHC2)";
     public static string GammaOff => IsRu ? "Выкл (Windows Default)" : "Off (Windows Default)";
     public static string Gamma22 => IsRu ? "Компенсация Gamma 2.2 (для Gloam Gamma 2.2)" : "Gamma 2.2 compensation (for Gloam Gamma 2.2)";
@@ -43,6 +61,8 @@ internal static class Strings
     public static string LanguageMenu => IsRu ? "Язык" : "Language";
     public static string LanguageAuto => IsRu ? "Авто (язык Windows)" : "Auto (Windows language)";
     public static string SyncBackdrop => IsRu ? "Фон панели задач (Mica / Acrylic)" : "Sync taskbar blur (Mica / Acrylic)";
+    public static string ExplorerContextMenu => IsRu ? "Меню Проводника (Установить как HDR-обои)" : "Explorer menu (Set as HDR Wallpaper)";
+    public static string ExplorerVerbLabel => IsRu ? "Установить как HDR-обои" : "Set as HDR Wallpaper";
     public static string Reattach => IsRu ? "Перепривязать обои" : "Reattach wallpaper";
     public static string Autostart => IsRu ? "Автозагрузка с Windows" : "Start with Windows";
     public static string OpenLog => IsRu ? "Открыть лог" : "Open log";

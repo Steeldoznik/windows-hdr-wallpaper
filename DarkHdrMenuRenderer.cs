@@ -97,10 +97,11 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     {
         var g = e.Graphics;
         int w = Math.Max(4, e.AffectedBounds.Width);
-        var barRect = new Rectangle(0, 0, w, 3);
+        int h = Math.Max(3, (int)MathF.Round(3f * (e.ToolStrip.DeviceDpi / 96f)));
+        var barRect = new Rectangle(0, 0, w, h);
 
         using var grad = new LinearGradientBrush(
-            new Rectangle(0, 0, w, 3),
+            new Rectangle(0, 0, w, h),
             System.Drawing.Color.Red,
             System.Drawing.Color.Blue,
             0f);
@@ -111,12 +112,12 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
             {
                 Colors = new[]
                 {
-                    System.Drawing.Color.FromArgb(138, 18, 42),
-                    System.Drawing.Color.FromArgb(224, 38, 62),
-                    System.Drawing.Color.FromArgb(255, 88, 56),
-                    System.Drawing.Color.FromArgb(255, 134, 64),
-                    System.Drawing.Color.FromArgb(224, 38, 62),
-                    System.Drawing.Color.FromArgb(138, 18, 42)
+                    System.Drawing.Color.FromArgb(196, 18, 46),
+                    System.Drawing.Color.FromArgb(255, 42, 68),
+                    System.Drawing.Color.FromArgb(255, 118, 44),
+                    System.Drawing.Color.FromArgb(255, 174, 56),
+                    System.Drawing.Color.FromArgb(255, 42, 68),
+                    System.Drawing.Color.FromArgb(196, 18, 46)
                 },
                 Positions = new[] { 0.0f, 0.22f, 0.45f, 0.58f, 0.80f, 1.0f }
             };
@@ -127,12 +128,12 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
             {
                 Colors = new[]
                 {
-                    System.Drawing.Color.FromArgb(235, 58, 82),
-                    System.Drawing.Color.FromArgb(245, 138, 42),
-                    System.Drawing.Color.FromArgb(245, 202, 54),
-                    System.Drawing.Color.FromArgb(46, 212, 122),
-                    System.Drawing.Color.FromArgb(38, 188, 238),
-                    System.Drawing.Color.FromArgb(52, 114, 255)
+                    System.Drawing.Color.FromArgb(255, 36, 76),
+                    System.Drawing.Color.FromArgb(255, 138, 6),
+                    System.Drawing.Color.FromArgb(255, 230, 12),
+                    System.Drawing.Color.FromArgb(12, 245, 122),
+                    System.Drawing.Color.FromArgb(6, 210, 255),
+                    System.Drawing.Color.FromArgb(82, 112, 255)
                 },
                 Positions = new[] { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f }
             };
@@ -179,8 +180,9 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         var r = e.ImageRectangle;
         int cx = r.X + r.Width / 2;
         int cy = r.Y + r.Height / 2;
+        int s = Math.Max(1, r.Width / 16);
 
-        using var pen = new Pen(gloam ? AccentGloam : AccentCyan, 2.0f)
+        using var pen = new Pen(gloam ? AccentGloam : AccentCyan, 2.0f * s)
         {
             StartCap = LineCap.Round,
             EndCap = LineCap.Round,
@@ -188,9 +190,9 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         };
         g.DrawLines(pen, new[]
         {
-            new Point(cx - 4, cy),
-            new Point(cx - 1, cy + 3),
-            new Point(cx + 5, cy - 3)
+            new Point(cx - 4 * s, cy),
+            new Point(cx - 1 * s, cy + 3 * s),
+            new Point(cx + 5 * s, cy - 3 * s)
         });
     }
 
@@ -225,7 +227,23 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     }
 }
 
-internal sealed class HdrBrightnessSliderControl : Control
+    // Non-HWND top spacer so ToolStripControlHost (brightness slider) never overlaps the 3px top RGB/HDR bar
+    internal sealed class MenuTopSpacerItem : ToolStripItem
+    {
+        public MenuTopSpacerItem(int height = 6)
+        {
+            AutoSize = false;
+            Enabled = false;
+            Size = new Size(1, height);
+            Margin = Padding.Empty;
+            Padding = Padding.Empty;
+        }
+
+        public override Size GetPreferredSize(Size constrainingSize) => Size;
+        protected override void OnPaint(PaintEventArgs e) { }
+    }
+
+    internal sealed class HdrBrightnessSliderControl : Control
 {
     private readonly Action<float> _onLiveChange;
     private readonly Action<float> _onCommit;
@@ -234,7 +252,9 @@ internal sealed class HdrBrightnessSliderControl : Control
 
     private const float MinVal = 0.10f;
     private const float MaxVal = 1.50f;
-    private const int TrackPadX = 14;
+
+    private float DpiScale => Math.Max(1.0f, DeviceDpi / 96.0f);
+    private int Scaled(float px) => (int)MathF.Round(px * DpiScale);
 
     public float ExposureValue
     {
@@ -257,15 +277,39 @@ internal sealed class HdrBrightnessSliderControl : Control
         _onCommit = onCommit;
 
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-        Size = new Size(216, 48);
         BackColor = System.Drawing.Color.FromArgb(20, 23, 32);
         Cursor = Cursors.Hand;
+        UpdateScaledSize();
+    }
+
+    public void UpdateScaledSize()
+    {
+        var sz = new Size(Scaled(224), Scaled(52));
+        if (Size != sz)
+        {
+            Size = sz;
+            MinimumSize = sz;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UpdateScaledSize();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        UpdateScaledSize();
+        Invalidate();
     }
 
     private void UpdateFromX(int mouseX)
     {
-        int trackW = Math.Max(1, Width - TrackPadX * 2);
-        float t = Math.Clamp((mouseX - TrackPadX) / (float)trackW, 0f, 1f);
+        int padX = Scaled(14);
+        int trackW = Math.Max(1, Width - padX * 2);
+        float t = Math.Clamp((mouseX - padX) / (float)trackW, 0f, 1f);
         float raw = MinVal + t * (MaxVal - MinVal);
         // Snap gently to 5% increments (smooth feel, easy to hit 100%)
         float snapped = MathF.Round(raw * 20f) / 20f;
@@ -314,6 +358,7 @@ internal sealed class HdrBrightnessSliderControl : Control
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(BackColor);
 
+        int padX = Scaled(14);
         int pct = (int)MathF.Round(_value * 100f);
         string title = Strings.BrightnessLabel;
         string pctText = $"{pct}%";
@@ -323,32 +368,33 @@ internal sealed class HdrBrightnessSliderControl : Control
         using var labelBrush = new SolidBrush(System.Drawing.Color.FromArgb(165, 176, 198));
         using var pctBrush = new SolidBrush(System.Drawing.Color.FromArgb(56, 198, 244));
 
-        g.DrawString(title, labelFont, labelBrush, TrackPadX - 1, 5);
+        int topY = Scaled(5);
+        g.DrawString(title, labelFont, labelBrush, padX - Scaled(1), topY);
         var pctSize = g.MeasureString(pctText, pctFont);
-        g.DrawString(pctText, pctFont, pctBrush, Width - TrackPadX - pctSize.Width + 2, 5);
+        g.DrawString(pctText, pctFont, pctBrush, Width - padX - pctSize.Width + Scaled(2), topY);
 
-        int trackY = 31;
-        int trackH = 5;
-        int trackW = Width - TrackPadX * 2;
+        int trackH = Math.Max(4, Scaled(5));
+        int trackY = Height - Scaled(16);
+        int trackW = Math.Max(4, Width - padX * 2);
         float t = (_value - MinVal) / (MaxVal - MinVal);
         int fillW = Math.Max(0, (int)MathF.Round(trackW * t));
 
         // Base track
         using (var trackBrush = new SolidBrush(System.Drawing.Color.FromArgb(44, 52, 72)))
-            g.FillRectangle(trackBrush, TrackPadX, trackY, trackW, trackH);
+            g.FillRectangle(trackBrush, padX, trackY, trackW, trackH);
 
         // 100% reference tick mark
         float t100 = (1.0f - MinVal) / (MaxVal - MinVal);
-        int tickX = TrackPadX + (int)MathF.Round(trackW * t100);
-        using (var tickPen = new Pen(System.Drawing.Color.FromArgb(95, 108, 136), 1f))
-            g.DrawLine(tickPen, tickX, trackY - 3, tickX, trackY + trackH + 3);
+        int tickX = padX + (int)MathF.Round(trackW * t100);
+        using (var tickPen = new Pen(System.Drawing.Color.FromArgb(95, 108, 136), Math.Max(1f, DpiScale)))
+            g.DrawLine(tickPen, tickX, trackY - Scaled(3), tickX, trackY + trackH + Scaled(3));
 
         // Filled luminous HDR gradient track
         if (fillW > 2)
         {
-            var fillRect = new Rectangle(TrackPadX, trackY, fillW, trackH);
+            var fillRect = new Rectangle(padX, trackY, fillW, trackH);
             using var grad = new LinearGradientBrush(
-                new Rectangle(TrackPadX, trackY, trackW, trackH),
+                new Rectangle(padX, trackY, trackW, trackH),
                 System.Drawing.Color.FromArgb(38, 175, 245),
                 System.Drawing.Color.FromArgb(245, 190, 58),
                 0f);
@@ -356,13 +402,12 @@ internal sealed class HdrBrightnessSliderControl : Control
         }
 
         // Crisp thumb knob
-        int thumbX = TrackPadX + fillW;
-        int thumbR = _dragging ? 7 : 6;
+        int thumbX = padX + fillW;
+        int thumbR = Scaled(_dragging ? 7 : 6);
         var thumbRect = new Rectangle(thumbX - thumbR, trackY + trackH / 2 - thumbR, thumbR * 2, thumbR * 2);
         using var thumbBrush = new SolidBrush(System.Drawing.Color.FromArgb(240, 245, 255));
-        using var thumbPen = new Pen(System.Drawing.Color.FromArgb(56, 198, 244), 2f);
+        using var thumbPen = new Pen(System.Drawing.Color.FromArgb(56, 198, 244), Math.Max(1.5f, 2.0f * DpiScale));
         g.FillEllipse(thumbBrush, thumbRect);
         g.DrawEllipse(thumbPen, thumbRect);
     }
 }
-

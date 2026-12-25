@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -54,37 +55,52 @@ internal static class ColorMetadataParser
     {
         if (iccBytes.Length < 132) return null;
 
-        // 1. Check standard ICC v4.4 'cicp' tag (0x63696370)
         uint tagCount = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(128, 4));
-        if (tagCount > 0 && tagCount < 512 && 132 + tagCount * 12 <= iccBytes.Length)
-        {
-            for (int i = 0; i < tagCount; i++)
-            {
-                int entryOff = 132 + i * 12;
-                uint sig = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff, 4));
-                uint dataOff = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff + 4, 4));
-                uint dataLen = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff + 8, 4));
+        if (tagCount == 0 || tagCount >= 512 || (ulong)132 + (ulong)tagCount * 12 > (ulong)iccBytes.Length)
+            return null;
 
-                if (sig == 0x63696370 && dataLen >= 12 && dataOff + 12 <= iccBytes.Length) // 'cicp'
-                {
-                    byte cp = iccBytes[dataOff + 8];
-                    byte tc = iccBytes[dataOff + 9];
-                    return FromCicp(cp, tc, "ICC-cicp");
-                }
+        var descBuilder = new StringBuilder();
+
+        for (int i = 0; i < tagCount; i++)
+        {
+            int entryOff = 132 + i * 12;
+            uint sig = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff, 4));
+            uint dataOff = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff + 4, 4));
+            uint dataLen = BinaryPrimitives.ReadUInt32BigEndian(iccBytes.AsSpan(entryOff + 8, 4));
+
+            if ((ulong)dataOff + dataLen > (ulong)iccBytes.Length)
+                continue;
+
+            // 1. Standard ICC v4.4 'cicp' tag (0x63696370)
+            if (sig == 0x63696370 && dataLen >= 12)
+            {
+                byte cp = iccBytes[dataOff + 8];
+                byte tc = iccBytes[dataOff + 9];
+                return FromCicp(cp, tc, "ICC-cicp");
+            }
+
+            // 2. Collect text ONLY from official description tags ('desc' / 'dmdd') to avoid false positives on binary LUT bytes
+            if (sig == 0x64657363 || sig == 0x646D6464) // 'desc' or 'dmdd'
+            {
+                ExtractIccTextTag(iccBytes.AsSpan((int)dataOff, (int)dataLen), descBuilder);
             }
         }
 
-        // 2. Fallback heuristic on ASCII/UTF-16 profile description
-        string ascii = Encoding.ASCII.GetString(iccBytes);
-        bool hasPq = ascii.Contains("PQ", StringComparison.Ordinal)
-                  || ascii.Contains("2084", StringComparison.Ordinal)
-                  || ascii.Contains("ST2084", StringComparison.OrdinalIgnoreCase);
-        bool hasHlg = ascii.Contains("HLG", StringComparison.OrdinalIgnoreCase);
-        bool has2020 = ascii.Contains("2020", StringComparison.Ordinal)
-                    || ascii.Contains("2100", StringComparison.Ordinal);
-        bool hasP3 = ascii.Contains("Display P3", StringComparison.OrdinalIgnoreCase)
-                  || ascii.Contains("DCI-P3", StringComparison.OrdinalIgnoreCase)
-                  || ascii.Contains("P3-D65", StringComparison.OrdinalIgnoreCase);
+        if (descBuilder.Length == 0)
+            return null;
+
+        string desc = descBuilder.ToString();
+        bool hasPq = ContainsToken(desc, "PQ")
+                  || desc.Contains("2084", StringComparison.Ordinal)
+                  || desc.Contains("ST2084", StringComparison.OrdinalIgnoreCase);
+        bool hasHlg = ContainsToken(desc, "HLG");
+        bool has2020 = desc.Contains("2020", StringComparison.Ordinal)
+                    || desc.Contains("2100", StringComparison.Ordinal);
+        bool hasP3 = desc.Contains("Display P3", StringComparison.OrdinalIgnoreCase)
+                  || desc.Contains("DCI-P3", StringComparison.OrdinalIgnoreCase)
+                  || desc.Contains("P3-D65", StringComparison.OrdinalIgnoreCase)
+                  || desc.Contains("P3 D65", StringComparison.OrdinalIgnoreCase)
+                  || desc.Contains("Image P3", StringComparison.OrdinalIgnoreCase);
 
         if (hasPq || hasHlg)
         {
@@ -109,6 +125,56 @@ internal static class ColorMetadataParser
         }
 
         return null;
+    }
+
+    private static bool ContainsToken(string text, string token)
+    {
+        int idx = 0;
+        while ((idx = text.IndexOf(token, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            bool leftOk = idx == 0 || !char.IsLetter(text[idx - 1]);
+            int end = idx + token.Length;
+            bool rightOk = end >= text.Length || !char.IsLetter(text[end]);
+            if (leftOk && rightOk)
+                return true;
+            idx += token.Length;
+        }
+        return false;
+    }
+
+    private static void ExtractIccTextTag(ReadOnlySpan<byte> tag, StringBuilder sb)
+    {
+        if (tag.Length < 12) return;
+        uint typeSig = BinaryPrimitives.ReadUInt32BigEndian(tag[..4]);
+
+        if (typeSig == 0x64657363) // ICC v2 'desc' (textDescriptionType)
+        {
+            uint asciiLen = BinaryPrimitives.ReadUInt32BigEndian(tag.Slice(8, 4));
+            if (asciiLen > 0 && (ulong)12 + asciiLen <= (ulong)tag.Length)
+            {
+                string s = Encoding.ASCII.GetString(tag.Slice(12, (int)asciiLen)).TrimEnd('\0');
+                if (s.Length > 0) sb.Append(' ').Append(s);
+            }
+        }
+        else if (typeSig == 0x6D6C7563 && tag.Length >= 16) // ICC v4 'mluc' (multiLocalizedUnicodeType)
+        {
+            uint recordCount = BinaryPrimitives.ReadUInt32BigEndian(tag.Slice(8, 4));
+            uint recordSize = BinaryPrimitives.ReadUInt32BigEndian(tag.Slice(12, 4));
+            if (recordCount == 0 || recordCount > 128 || recordSize < 12) return;
+
+            for (uint r = 0; r < recordCount; r++)
+            {
+                ulong recOff = 16 + (ulong)r * recordSize;
+                if (recOff + 12 > (ulong)tag.Length) break;
+                uint strLen = BinaryPrimitives.ReadUInt32BigEndian(tag.Slice((int)recOff + 4, 4));
+                uint strOff = BinaryPrimitives.ReadUInt32BigEndian(tag.Slice((int)recOff + 8, 4));
+                if (strLen > 0 && (ulong)strOff + strLen <= (ulong)tag.Length)
+                {
+                    string s = Encoding.BigEndianUnicode.GetString(tag.Slice((int)strOff, (int)strLen)).TrimEnd('\0');
+                    if (s.Length > 0) sb.Append(' ').Append(s);
+                }
+            }
+        }
     }
 
     private static ImageColorInfo? ParsePngMetadata(string path)
@@ -136,33 +202,252 @@ internal static class ColorMetadataParser
             }
 
             long skip = (long)len + 4; // payload + CRC
-            if (fs.Position + skip > fs.Length) break;
+            if (skip < 0 || fs.Position + skip > fs.Length) break;
             fs.Seek(skip, SeekOrigin.Current);
         }
         return null;
     }
 
+    // Box-aware ISO-BMFF (AVIF / HEIC / HEIF) parser:
+    // walks top-level boxes (skipping mdat so end-of-file 'meta' boxes are found)
+    // and resolves 'pitm' + 'ipma' + 'ipco' so the primary image's 'colr' is selected instead of a thumbnail's.
     private static ImageColorInfo? ParseIsoBmffColr(string path)
     {
-        // Read first 256 KB (covers meta/iprp/ipco/colr boxes in AVIF/HEIF)
         using var fs = File.OpenRead(path);
-        int readLen = (int)Math.Min(fs.Length, 262144);
-        byte[] buf = new byte[readLen];
-        int actual = fs.Read(buf, 0, readLen);
-        var span = buf.AsSpan(0, actual);
+        long fileLen = fs.Length;
+        Span<byte> hdr = stackalloc byte[16];
 
-        // Scan for 'colr' + 'nclx' box pattern: [size:4]['c','o','l','r']['n','c','l','x'][cp:2][tc:2][mc:2][flags:1]
-        for (int i = 4; i <= span.Length - 15; i++)
+        while (fs.Position + 8 <= fileLen)
         {
-            if (span[i] == (byte)'c' && span[i + 1] == (byte)'o' && span[i + 2] == (byte)'l' && span[i + 3] == (byte)'r'
-                && span[i + 4] == (byte)'n' && span[i + 5] == (byte)'c' && span[i + 6] == (byte)'l' && span[i + 7] == (byte)'x')
+            long boxStart = fs.Position;
+            if (fs.Read(hdr[..8]) != 8) break;
+            ulong size = BinaryPrimitives.ReadUInt32BigEndian(hdr[..4]);
+            uint type = BinaryPrimitives.ReadUInt32BigEndian(hdr[4..8]);
+            long headerLen = 8;
+
+            if (size == 1)
             {
-                ushort cp = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(i + 8, 2));
-                ushort tc = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(i + 10, 2));
-                return FromCicp(cp, tc, "ISOBMFF-nclx");
+                if (fs.Read(hdr.Slice(8, 8)) != 8) break;
+                size = BinaryPrimitives.ReadUInt64BigEndian(hdr.Slice(8, 8));
+                headerLen = 16;
             }
+            else if (size == 0)
+            {
+                size = (ulong)(fileLen - boxStart);
+            }
+
+            if (size < (ulong)headerLen) break;
+            long boxEnd = boxStart + (long)Math.Min(size, (ulong)(fileLen - boxStart));
+
+            if (type == 0x6D657461) // 'meta'
+            {
+                long payloadLen = boxEnd - (boxStart + headerLen);
+                if (payloadLen > 4 && payloadLen <= 4 * 1024 * 1024)
+                {
+                    byte[] metaBuf = new byte[payloadLen];
+                    int read = fs.Read(metaBuf, 0, (int)payloadLen);
+                    if (read > 4)
+                    {
+                        var info = ParseIsoBmffMetaPayload(metaBuf.AsSpan(4, read - 4)); // skip 4-byte FullBox version+flags
+                        if (info != null) return info;
+                    }
+                }
+            }
+
+            if (boxEnd <= boxStart) break;
+            fs.Position = boxEnd;
         }
         return null;
+    }
+
+    private static ImageColorInfo? ParseIsoBmffMetaPayload(ReadOnlySpan<byte> meta)
+    {
+        uint? primaryItemId = null;
+        var colrByPropertyIndex = new Dictionary<int, ImageColorInfo>();
+        ImageColorInfo? firstColr = null;
+        var ipmaMap = new Dictionary<uint, List<int>>();
+
+        int pos = 0;
+        while (pos + 8 <= meta.Length)
+        {
+            if (!TryReadBox(meta, pos, out uint type, out int payloadStart, out int boxEnd))
+                break;
+
+            var payload = meta.Slice(payloadStart, boxEnd - payloadStart);
+            if (type == 0x7069746D && payload.Length >= 6) // 'pitm'
+            {
+                byte ver = payload[0];
+                if (ver == 0 && payload.Length >= 6)
+                    primaryItemId = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(4, 2));
+                else if (ver >= 1 && payload.Length >= 8)
+                    primaryItemId = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+            }
+            else if (type == 0x69707270) // 'iprp'
+            {
+                ParseIprpBox(payload, colrByPropertyIndex, ref firstColr, ipmaMap);
+            }
+
+            pos = boxEnd;
+        }
+
+        if (primaryItemId.HasValue && ipmaMap.TryGetValue(primaryItemId.Value, out var propIndices))
+        {
+            // Prefer explicit 'nclx' over ICC if multiple colr boxes are attached to the primary item
+            ImageColorInfo? fallbackPrimary = null;
+            foreach (int idx in propIndices)
+            {
+                if (colrByPropertyIndex.TryGetValue(idx, out var ci))
+                {
+                    if (ci.SourceTag.StartsWith("ISOBMFF-nclx", StringComparison.Ordinal))
+                        return ci;
+                    fallbackPrimary ??= ci;
+                }
+            }
+            if (fallbackPrimary != null)
+                return fallbackPrimary;
+        }
+
+        return firstColr;
+    }
+
+    private static void ParseIprpBox(
+        ReadOnlySpan<byte> iprp,
+        Dictionary<int, ImageColorInfo> colrByPropIndex,
+        ref ImageColorInfo? firstColr,
+        Dictionary<uint, List<int>> ipmaMap)
+    {
+        int pos = 0;
+        while (pos + 8 <= iprp.Length)
+        {
+            if (!TryReadBox(iprp, pos, out uint type, out int payloadStart, out int boxEnd))
+                break;
+
+            var payload = iprp.Slice(payloadStart, boxEnd - payloadStart);
+            if (type == 0x6970636F) // 'ipco' (1-indexed property container)
+            {
+                int p = 0;
+                int propIdx = 1;
+                while (p + 8 <= payload.Length)
+                {
+                    if (!TryReadBox(payload, p, out uint pType, out int pStart, out int pEnd))
+                        break;
+
+                    if (pType == 0x636F6C72) // 'colr'
+                    {
+                        var colrInfo = ParseColrPayload(payload.Slice(pStart, pEnd - pStart));
+                        if (colrInfo != null)
+                        {
+                            colrByPropIndex[propIdx] = colrInfo;
+                            firstColr ??= colrInfo;
+                        }
+                    }
+
+                    propIdx++;
+                    p = pEnd;
+                }
+            }
+            else if (type == 0x69706D61 && payload.Length >= 8) // 'ipma'
+            {
+                byte ver = payload[0];
+                uint flags = ((uint)payload[1] << 16) | ((uint)payload[2] << 8) | payload[3];
+                bool largePropIdx = (flags & 1) != 0;
+                uint entryCount = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+                int off = 8;
+
+                for (uint e = 0; e < entryCount && off < payload.Length; e++)
+                {
+                    uint itemId;
+                    if (ver < 1)
+                    {
+                        if (off + 2 > payload.Length) break;
+                        itemId = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(off, 2));
+                        off += 2;
+                    }
+                    else
+                    {
+                        if (off + 4 > payload.Length) break;
+                        itemId = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(off, 4));
+                        off += 4;
+                    }
+
+                    if (off >= payload.Length) break;
+                    int assocCount = payload[off++];
+                    if (!ipmaMap.TryGetValue(itemId, out var list))
+                    {
+                        list = new List<int>(assocCount);
+                        ipmaMap[itemId] = list;
+                    }
+
+                    for (int a = 0; a < assocCount; a++)
+                    {
+                        if (largePropIdx)
+                        {
+                            if (off + 2 > payload.Length) break;
+                            ushort raw = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(off, 2));
+                            off += 2;
+                            list.Add(raw & 0x7FFF);
+                        }
+                        else
+                        {
+                            if (off + 1 > payload.Length) break;
+                            byte raw = payload[off++];
+                            list.Add(raw & 0x7F);
+                        }
+                    }
+                }
+            }
+
+            pos = boxEnd;
+        }
+    }
+
+    private static ImageColorInfo? ParseColrPayload(ReadOnlySpan<byte> colr)
+    {
+        if (colr.Length < 4) return null;
+        uint colourType = BinaryPrimitives.ReadUInt32BigEndian(colr[..4]);
+
+        if (colourType == 0x6E636C78 && colr.Length >= 10) // 'nclx'
+        {
+            ushort cp = BinaryPrimitives.ReadUInt16BigEndian(colr.Slice(4, 2));
+            ushort tc = BinaryPrimitives.ReadUInt16BigEndian(colr.Slice(6, 2));
+            return FromCicp(cp, tc, "ISOBMFF-nclx");
+        }
+        if ((colourType == 0x70726F66 || colourType == 0x72494343) && colr.Length > 136) // 'prof' or 'rICC'
+        {
+            return ParseIccProfile(colr.Slice(4).ToArray());
+        }
+        return null;
+    }
+
+    private static bool TryReadBox(ReadOnlySpan<byte> buf, int pos, out uint type, out int payloadStart, out int boxEnd)
+    {
+        type = 0;
+        payloadStart = 0;
+        boxEnd = 0;
+        if (pos + 8 > buf.Length) return false;
+
+        ulong size = BinaryPrimitives.ReadUInt32BigEndian(buf.Slice(pos, 4));
+        type = BinaryPrimitives.ReadUInt32BigEndian(buf.Slice(pos + 4, 4));
+        int hdrLen = 8;
+
+        if (size == 1)
+        {
+            if (pos + 16 > buf.Length) return false;
+            size = BinaryPrimitives.ReadUInt64BigEndian(buf.Slice(pos + 8, 8));
+            hdrLen = 16;
+        }
+        else if (size == 0)
+        {
+            size = (ulong)(buf.Length - pos);
+        }
+
+        if (size < (ulong)hdrLen) return false;
+        long end = pos + (long)Math.Min(size, (ulong)(buf.Length - pos));
+        if (end <= pos) return false;
+
+        payloadStart = pos + hdrLen;
+        boxEnd = (int)end;
+        return true;
     }
 
     private static ImageColorInfo FromCicp(int primaries, int transfer, string sourceTag)
