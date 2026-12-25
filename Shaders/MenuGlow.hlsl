@@ -1,6 +1,6 @@
 cbuffer GlowParams : register(b0) {
     float hdrScRgbBoost; // e.g. sdrWhiteScRgb * 1.42 (brighter than SDR white in linear scRGB)
-    float isGloamTheme;  // 0 = RGB HDR rainbow, 1 = Gloam crimson-amber
+    float themeId;       // 0=Rainbow, 1=Gloam, 2=Brightness, 3=Monitors, 4=Scale, 5=Slideshow, 6=Language, 7=Night
     float sdrWhiteScRgb;
     float gammaComp;     // 0=Off, 2.2=Gloam Gamma22 inverse, 2.4=Gloam Gamma24 inverse
 };
@@ -47,8 +47,13 @@ float InverseGloamChannel(float v, float sdrW, float g) {
     return x * sdrW;
 }
 
+float3 SampleSymmetric3(float x, float3 edge, float3 mid, float3 core) {
+    float d = abs(saturate(x) - 0.5) * 2.0;
+    if (d < 0.45) return lerp(core, mid, d / 0.45);
+    return lerp(mid, edge, (d - 0.45) / 0.55);
+}
+
 float3 SampleRainbow(float x) {
-    // 6-stop saturated HDR rainbow spectrum
     const float3 c0 = float3(1.00, 0.14, 0.30); // Crimson Red
     const float3 c1 = float3(1.00, 0.54, 0.02); // Vivid Orange
     const float3 c2 = float3(1.00, 0.90, 0.05); // Luminous Gold
@@ -64,20 +69,45 @@ float3 SampleRainbow(float x) {
     return lerp(c4, c5, t - 4.0);
 }
 
-float3 SampleGloam(float x) {
-    const float3 c0 = float3(0.76, 0.06, 0.18);
-    const float3 c1 = float3(1.00, 0.16, 0.26);
-    const float3 c2 = float3(1.00, 0.48, 0.14);
-    const float3 c3 = float3(1.00, 0.68, 0.22);
-
-    float d = abs(saturate(x) - 0.5) * 2.0; // symmetric bright core
-    if (d < 0.33) return lerp(c3, c2, d / 0.33);
-    if (d < 0.68) return lerp(c2, c1, (d - 0.33) / 0.35);
-    return lerp(c1, c0, (d - 0.68) / 0.32);
+float3 SampleTheme(float x, float tid) {
+    float3 res;
+    if (tid < 0.5) {
+        // 0: Main Menu - Signature HDR Rainbow
+        res = SampleRainbow(x);
+    } else if (tid < 1.5) {
+        // 1: Gloam / MHC2 Gamma - Deep Ruby -> Crimson -> Warm Ember Core
+        res = SampleSymmetric3(x, float3(0.76, 0.06, 0.18), float3(1.00, 0.22, 0.28), float3(1.00, 0.68, 0.22));
+    } else if (tid < 2.5) {
+        // 2: Brightness & OLED Care - Deep Amber -> Solar Gold -> Luminous Sunlight Core
+        res = SampleSymmetric3(x, float3(0.79, 0.41, 0.03), float3(1.00, 0.72, 0.11), float3(1.00, 0.94, 0.60));
+    } else if (tid < 3.5) {
+        // 3: Monitors - Deep Sapphire -> Electric OLED Cyan -> Ice Aqua Core
+        res = SampleSymmetric3(x, float3(0.09, 0.32, 0.85), float3(0.02, 0.78, 1.00), float3(0.52, 0.95, 1.00));
+    } else if (tid < 4.5) {
+        // 4: Scale Mode - Deep Teal -> Vivid Emerald -> Mint-Cyan Core
+        res = SampleSymmetric3(x, float3(0.03, 0.50, 0.42), float3(0.06, 0.85, 0.55), float3(0.42, 0.98, 0.82));
+    } else if (tid < 5.5) {
+        // 5: Slideshow - Deep Indigo -> Vivid Violet -> Soft Orchid-Magenta Core
+        res = SampleSymmetric3(x, float3(0.36, 0.17, 0.88), float3(0.64, 0.32, 1.00), float3(0.95, 0.45, 0.78));
+    } else if (tid < 6.5) {
+        // 6: Settings - Steel Azure -> Sky Blue -> Soft Pearl Core
+        res = SampleSymmetric3(x, float3(0.23, 0.45, 0.77), float3(0.42, 0.76, 1.00), float3(0.80, 0.92, 1.00));
+    } else if (tid < 7.5) {
+        // 7: Night Mode - Midnight Indigo -> Twilight Violet -> Warm Sunset Coral
+        float t = saturate(x) * 2.0;
+        const float3 n0 = float3(0.14, 0.22, 0.62);
+        const float3 n1 = float3(0.45, 0.28, 0.88);
+        const float3 n2 = float3(0.95, 0.48, 0.38);
+        res = (t < 1.0) ? lerp(n0, n1, t) : lerp(n1, n2, t - 1.0);
+    } else {
+        // 8: Diagnostics & Updates - Cool Slate -> Platinum Silver -> Crisp Ice White
+        res = SampleSymmetric3(x, float3(0.32, 0.39, 0.52), float3(0.62, 0.72, 0.86), float3(0.90, 0.94, 1.00));
+    }
+    return res;
 }
 
 float4 PSMain(VSOut i) : SV_Target {
-    float3 srgb = (isGloamTheme > 0.5) ? SampleGloam(i.uv.x) : SampleRainbow(i.uv.x);
+    float3 srgb = SampleTheme(i.uv.x, themeId);
     // Subtle vertical bright core across the 3-4px strip
     float vProfile = lerp(0.88, 1.08, 1.0 - abs(i.uv.y * 2.0 - 1.0));
     float3 lin = SrgbToLinear(srgb) * hdrScRgbBoost * vProfile;

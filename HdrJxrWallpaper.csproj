@@ -5,7 +5,7 @@
     <AssemblyName>WindowsHdrWallpaper</AssemblyName>
     <RootNamespace>HdrJxrWallpaper</RootNamespace>
     <Product>Windows HDR Wallpaper</Product>
-    <Version>1.2.2</Version>
+    <Version>1.3.0</Version>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>app.ico</ApplicationIcon>

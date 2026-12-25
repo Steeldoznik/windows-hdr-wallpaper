@@ -51,9 +51,12 @@ internal sealed class MonitorsForm : Form
     private readonly Action<bool> _onSetAllHdr;
     private readonly Action<MonitorTarget, List<MonitorTarget>> _onToggleMonitor;
     private readonly Action<MonitorTarget, List<MonitorTarget>> _onPickWallpaper;
+    private readonly Action<MonitorTarget, List<MonitorTarget>, string> _onDropWallpaper;
     private readonly Action<MonitorTarget> _onResetCustomWallpaper;
     private readonly Action<MonitorTarget, string?> _onSetGammaOverride;
     private readonly Action<MonitorTarget, string?> _onSetScaleOverride;
+    private readonly Func<string, string, Bitmap?> _getThumbnail;
+    private readonly Func<string, bool> _isSupportedFile;
 
     private readonly Panel _headerPanel;
     private readonly Label _titleLabel;
@@ -61,11 +64,13 @@ internal sealed class MonitorsForm : Form
     private readonly Panel _allHdrBar;
     private readonly DarkToggleSwitch _allHdrToggle;
     private readonly Label _allHdrLabel;
+    private readonly Label _dropHintLabel;
     private readonly FlowLayoutPanel _cardsPanel;
     private readonly List<Font> _cardFonts = new();
     private ContextMenuStrip? _activePopup;
     private Font? _titleOwnedFont;
     private Font? _allHdrOwnedFont;
+    private Font? _dropHintOwnedFont;
     private bool _rebuilding;
     private int _builtForDpi;
 
@@ -97,9 +102,12 @@ internal sealed class MonitorsForm : Form
         Action<bool> onSetAllHdr,
         Action<MonitorTarget, List<MonitorTarget>> onToggleMonitor,
         Action<MonitorTarget, List<MonitorTarget>> onPickWallpaper,
+        Action<MonitorTarget, List<MonitorTarget>, string> onDropWallpaper,
         Action<MonitorTarget> onResetCustomWallpaper,
         Action<MonitorTarget, string?> onSetGammaOverride,
-        Action<MonitorTarget, string?> onSetScaleOverride)
+        Action<MonitorTarget, string?> onSetScaleOverride,
+        Func<string, string, Bitmap?> getThumbnail,
+        Func<string, bool> isSupportedFile)
     {
         _appIcon = appIcon;
         _glowHost = glowHost;
@@ -109,9 +117,12 @@ internal sealed class MonitorsForm : Form
         _onSetAllHdr = onSetAllHdr;
         _onToggleMonitor = onToggleMonitor;
         _onPickWallpaper = onPickWallpaper;
+        _onDropWallpaper = onDropWallpaper;
         _onResetCustomWallpaper = onResetCustomWallpaper;
         _onSetGammaOverride = onSetGammaOverride;
         _onSetScaleOverride = onSetScaleOverride;
+        _getThumbnail = getThumbnail;
+        _isSupportedFile = isSupportedFile;
 
         Text = Strings.MonitorsWindowTitle;
         Icon = appIcon;
@@ -143,25 +154,7 @@ internal sealed class MonitorsForm : Form
         _headerPanel.MouseDown += OnHeaderDragMouseDown;
         _headerPanel.Paint += (_, pe) =>
         {
-            int w = Math.Max(4, _headerPanel.Width);
-            int barH = Math.Max(3, S(3));
-            using (var grad = new LinearGradientBrush(new Rectangle(0, 0, w, barH), System.Drawing.Color.Red, System.Drawing.Color.Blue, 0f))
-            {
-                grad.InterpolationColors = new ColorBlend
-                {
-                    Colors = new[]
-                    {
-                        System.Drawing.Color.FromArgb(255, 36, 76),
-                        System.Drawing.Color.FromArgb(255, 138, 6),
-                        System.Drawing.Color.FromArgb(255, 230, 12),
-                        System.Drawing.Color.FromArgb(12, 245, 122),
-                        System.Drawing.Color.FromArgb(6, 210, 255),
-                        System.Drawing.Color.FromArgb(82, 112, 255)
-                    },
-                    Positions = new[] { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f }
-                };
-                pe.Graphics.FillRectangle(grad, 0, 0, w, barH);
-            }
+            DarkHdrMenuRenderer.PaintTopGlowBar(pe.Graphics, _headerPanel.Width, Math.Max(3, S(3)), GlowTheme.Monitors);
 
             int icoSz = S(18);
             pe.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -213,6 +206,15 @@ internal sealed class MonitorsForm : Form
         _allHdrLabel.Click += (_, _) => _allHdrToggle.Checked = !_allHdrToggle.Checked;
         _allHdrBar.Controls.Add(_allHdrLabel);
 
+        _dropHintLabel = new Label
+        {
+            Text = Strings.DropHintShort,
+            AutoSize = true,
+            ForeColor = MutedColor,
+            BackColor = System.Drawing.Color.Transparent
+        };
+        _allHdrBar.Controls.Add(_dropHintLabel);
+
         _cardsPanel = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -226,7 +228,7 @@ internal sealed class MonitorsForm : Form
         Controls.Add(_allHdrBar);
         Controls.Add(_headerPanel);
 
-        _glowHost.AttachToForm(this, isGloamTheme: false);
+        _glowHost.AttachToForm(this, GlowTheme.Monitors);
         RebuildCards();
         PositionOnCursorMonitor();
     }
@@ -263,6 +265,10 @@ internal sealed class MonitorsForm : Form
         _allHdrToggle.Size = new Size(S(38), S(20));
         ReplaceOwnedFont(_allHdrLabel, ref _allHdrOwnedFont, new Font("Segoe UI", Math.Max(9f, 13f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
         _allHdrLabel.Location = new Point(S(62), S(11));
+        ReplaceOwnedFont(_dropHintLabel, ref _dropHintOwnedFont, new Font("Segoe UI", Math.Max(9f, 11.2f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+        _dropHintLabel.Text = Strings.DropHintShort;
+        int hintW = TextRenderer.MeasureText(_dropHintLabel.Text, _dropHintLabel.Font).Width;
+        _dropHintLabel.Location = new Point(Math.Max(S(210), Width - hintW - S(16)), S(13));
 
         _cardsPanel.Padding = new Padding(S(14), S(2), S(14), S(12));
     }
@@ -353,9 +359,9 @@ internal sealed class MonitorsForm : Form
             var fBadgeHdr = TrackCardFont(11.2f, FontStyle.Bold);
             var fBadgeSdr = TrackCardFont(11.2f, FontStyle.Regular);
 
-            int formW = S(524);
+            int formW = S(564);
             int cardW = formW - S(28);
-            int cardH = S(116);
+            int cardH = S(128);
             int cardGap = S(10);
 
             var nameCounts = monitors.GroupBy(m => m.FriendlyName, StringComparer.OrdinalIgnoreCase)
@@ -423,7 +429,28 @@ internal sealed class MonitorsForm : Form
                 badge.Location = new Point(cardW - badge.Width - S(14), S(12));
                 card.Controls.Add(badge);
 
-                // Row 2: Wallpaper filename + Choose + Reset buttons
+                // Row 2: Thumbnail + Wallpaper filename + Choose + Reset buttons
+                string effectiveImgPath = isActive
+                    ? (hasCustom ? mc!.ImagePath : cfg.ImagePath)
+                    : "";
+                string effectiveScale = !string.IsNullOrWhiteSpace(mc?.ScaleMode) ? mc!.ScaleMode! : cfg.ScaleMode;
+                Bitmap? thumbBmp = (!string.IsNullOrWhiteSpace(effectiveImgPath) && File.Exists(effectiveImgPath))
+                    ? _getThumbnail(effectiveImgPath, effectiveScale)
+                    : null;
+
+                var thumbBox = new ThumbnailPreviewBox(thumbBmp, isActive, S(5))
+                {
+                    Location = new Point(S(14), S(42)),
+                    Size = new Size(S(74), S(42)),
+                    Cursor = Cursors.Hand
+                };
+                thumbBox.Click += (_, _) =>
+                {
+                    _onPickWallpaper(capturedMon, capturedAll);
+                    RebuildCards();
+                };
+                card.Controls.Add(thumbBox);
+
                 string wpText;
                 if (!isActive)
                     wpText = Strings.MonitorUsingWindowsWallpaper;
@@ -436,10 +463,10 @@ internal sealed class MonitorsForm : Form
 
                 var btnReset = new DarkRoundedButton(Strings.MonitorResetShort, isPrimary: false, DpiScale, fBtnNormal)
                 {
-                    Size = new Size(S(84), S(28)),
+                    Size = new Size(S(82), S(28)),
                     Enabled = hasCustom
                 };
-                btnReset.Location = new Point(cardW - btnReset.Width - S(14), S(43));
+                btnReset.Location = new Point(cardW - btnReset.Width - S(14), S(49));
                 btnReset.Click += (_, _) =>
                 {
                     _onResetCustomWallpaper(capturedMon);
@@ -449,9 +476,9 @@ internal sealed class MonitorsForm : Form
 
                 var btnPick = new DarkRoundedButton(Strings.MonitorPickShort, isPrimary: true, DpiScale, fBtnPrimary)
                 {
-                    Size = new Size(S(96), S(28))
+                    Size = new Size(S(94), S(28))
                 };
-                btnPick.Location = new Point(btnReset.Left - btnPick.Width - S(7), S(43));
+                btnPick.Location = new Point(btnReset.Left - btnPick.Width - S(7), S(49));
                 btnPick.Click += (_, _) =>
                 {
                     _onPickWallpaper(capturedMon, capturedAll);
@@ -466,8 +493,8 @@ internal sealed class MonitorsForm : Form
                     Font = fWp,
                     ForeColor = hasCustom ? TextColor : MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(S(14), S(48)),
-                    Size = new Size(Math.Max(S(120), btnPick.Left - S(22)), S(20))
+                    Location = new Point(S(98), S(54)),
+                    Size = new Size(Math.Max(S(110), btnPick.Left - S(106)), S(20))
                 };
                 card.Controls.Add(wpLabel);
 
@@ -479,7 +506,7 @@ internal sealed class MonitorsForm : Form
                     Font = fMeta,
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(S(14), S(82))
+                    Location = new Point(S(14), S(95))
                 };
                 card.Controls.Add(lblGamma);
 
@@ -493,12 +520,12 @@ internal sealed class MonitorsForm : Form
                 int gammaLeft = S(14) + TextRenderer.MeasureText("Gloam:", lblGamma.Font).Width + S(4);
                 var selGamma = new DarkSelectPill(gammaDisplay, isGloamAccent: !string.IsNullOrWhiteSpace(mc?.GammaCompensation), DpiScale, fPill)
                 {
-                    Location = new Point(gammaLeft, S(77)),
-                    Size = new Size(S(152), S(27))
+                    Location = new Point(gammaLeft, S(90)),
+                    Size = new Size(S(158), S(27))
                 };
                 selGamma.Click += (_, _) =>
                 {
-                    var pop = CreateSelectorPopup(isGloamTheme: true, new (string label, bool selected, Action onClick)[]
+                    var pop = CreateSelectorPopup(GlowTheme.Gloam, new (string label, bool selected, Action onClick)[]
                     {
                         ($"{Strings.GlobalShort} ({cfg.GammaCompensation})", string.IsNullOrWhiteSpace(mc?.GammaCompensation), () => { _onSetGammaOverride(capturedMon, null); RebuildCards(); }),
                         (Strings.GammaOffShort, string.Equals(mc?.GammaCompensation, "Off", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Off"); RebuildCards(); }),
@@ -517,44 +544,51 @@ internal sealed class MonitorsForm : Form
                     Font = fMeta,
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(selGamma.Right + S(16), S(82))
+                    Location = new Point(selGamma.Right + S(16), S(95))
                 };
                 card.Controls.Add(lblScale);
 
                 string scaleDisplay = mc?.ScaleMode switch
                 {
                     "Fill" => "Fill",
-                    "Fit" => "Fit (OLED)",
+                    "Fit" => "Fit",
                     "Stretch" => "Stretch",
                     _ => $"{Strings.GlobalShort} ({cfg.ScaleMode})"
                 };
                 int scaleLeft = lblScale.Left + TextRenderer.MeasureText(scaleLblTxt, lblScale.Font).Width + S(4);
                 var selScale = new DarkSelectPill(scaleDisplay, isGloamAccent: false, DpiScale, fPill)
                 {
-                    Location = new Point(scaleLeft, S(77)),
+                    Location = new Point(scaleLeft, S(90)),
                     Size = new Size(Math.Max(S(116), cardW - scaleLeft - S(14)), S(27))
                 };
                 selScale.Click += (_, _) =>
                 {
-                    var pop = CreateSelectorPopup(isGloamTheme: false, new (string label, bool selected, Action onClick)[]
+                    var pop = CreateSelectorPopup(GlowTheme.Scale, new (string label, bool selected, Action onClick)[]
                     {
                         ($"{Strings.GlobalShort} ({cfg.ScaleMode})", string.IsNullOrWhiteSpace(mc?.ScaleMode), () => { _onSetScaleOverride(capturedMon, null); RebuildCards(); }),
                         ("Fill", string.Equals(mc?.ScaleMode, "Fill", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fill"); RebuildCards(); }),
-                        ("Fit (OLED)", string.Equals(mc?.ScaleMode, "Fit", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fit"); RebuildCards(); }),
+                        ("Fit", string.Equals(mc?.ScaleMode, "Fit", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fit"); RebuildCards(); }),
                         ("Stretch", string.Equals(mc?.ScaleMode, "Stretch", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Stretch"); RebuildCards(); })
                     });
                     pop.Show(selScale, new Point(0, selScale.Height + 2));
                 };
                 card.Controls.Add(selScale);
 
+                // Drag & Drop HDR/SDR files directly onto any part of the monitor card
+                AttachCardDragDrop(card, capturedMon, capturedAll);
+                foreach (Control child in new Control[] { thumbBox, wpLabel, nameLbl, lblGamma, lblScale })
+                    AttachCardDragDrop(child, capturedMon, capturedAll, card);
+
                 _cardsPanel.Controls.Add(card);
             }
 
             int contentH = _headerPanel.Height + _allHdrBar.Height + S(14) + monitors.Count * (cardH + cardGap);
             var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int maxH = Math.Min(S(640), wa.Height - S(64));
-            ClientSize = new Size(formW, Math.Clamp(contentH, S(180), maxH));
+            int maxH = Math.Min(S(680), wa.Height - S(64));
+            ClientSize = new Size(formW, Math.Clamp(contentH, S(188), maxH));
             _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
+            int hintW2 = TextRenderer.MeasureText(_dropHintLabel.Text, _dropHintLabel.Font).Width;
+            _dropHintLabel.Location = new Point(Math.Max(S(210), formW - hintW2 - S(16)), S(13));
             _headerPanel.Invalidate();
 
             _cardsPanel.ResumeLayout();
@@ -565,15 +599,13 @@ internal sealed class MonitorsForm : Form
         }
     }
 
-    private ContextMenuStrip CreateSelectorPopup(bool isGloamTheme, (string label, bool selected, Action onClick)[] options)
+    private ContextMenuStrip CreateSelectorPopup(GlowTheme theme, (string label, bool selected, Action onClick)[] options)
     {
         DisposeOwnedPopups();
 
         var menu = new ContextMenuStrip();
-        DarkHdrMenuRenderer.ApplyToMenu(menu);
-        if (isGloamTheme)
-            DarkHdrMenuRenderer.StyleDropDown(menu, gloamRedTheme: true);
-        _glowHost.AttachToDropDown(menu, isGloamTheme: isGloamTheme);
+        DarkHdrMenuRenderer.ApplyToMenu(menu, theme);
+        _glowHost.AttachToDropDown(menu, theme);
 
         foreach (var (label, selected, onClick) in options)
         {
@@ -593,8 +625,50 @@ internal sealed class MonitorsForm : Form
             DisposeCardFonts();
             _titleOwnedFont?.Dispose(); _titleOwnedFont = null;
             _allHdrOwnedFont?.Dispose(); _allHdrOwnedFont = null;
+            _dropHintOwnedFont?.Dispose(); _dropHintOwnedFont = null;
         }
         base.Dispose(disposing);
+    }
+
+    private string? ExtractDroppedImageFile(DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) != true) return null;
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return null;
+        foreach (var f in files)
+        {
+            if (File.Exists(f) && _isSupportedFile(f))
+                return f;
+        }
+        return null;
+    }
+
+    private void AttachCardDragDrop(Control target, MonitorTarget mon, List<MonitorTarget> all, RoundedCardPanel? visualCard = null)
+    {
+        var card = visualCard ?? (target as RoundedCardPanel);
+        target.AllowDrop = true;
+        target.DragEnter += (_, e) =>
+        {
+            if (ExtractDroppedImageFile(e) != null)
+            {
+                e.Effect = DragDropEffects.Copy;
+                card?.SetDragHover(true);
+            }
+            else
+            {
+                e.Effect = DragDropEffects.None;
+            }
+        };
+        target.DragLeave += (_, _) => card?.SetDragHover(false);
+        target.DragDrop += (_, e) =>
+        {
+            card?.SetDragHover(false);
+            string? path = ExtractDroppedImageFile(e);
+            if (path != null)
+            {
+                _onDropWallpaper(mon, all, path);
+                RebuildCards();
+            }
+        };
     }
 
     private static void EnableDarkRoundedWindow(IntPtr hwnd)
@@ -617,12 +691,22 @@ internal sealed class MonitorsForm : Form
     {
         private readonly bool _active;
         private readonly int _radius;
+        private bool _dragHover;
 
         public RoundedCardPanel(bool active, int radius)
         {
             _active = active;
             _radius = radius;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        public void SetDragHover(bool hover)
+        {
+            if (_dragHover != hover)
+            {
+                _dragHover = hover;
+                Invalidate();
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -633,9 +717,53 @@ internal sealed class MonitorsForm : Form
 
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             using var path = BuildRoundRect(r, _radius);
-            using var fill = new SolidBrush(_active ? CardBg : CardBgInactive);
-            using var border = new Pen(_active ? ActiveCardBorder : CardBorder, 1f);
+            using var fill = new SolidBrush(_dragHover ? System.Drawing.Color.FromArgb(30, 44, 62) : (_active ? CardBg : CardBgInactive));
+            using var border = new Pen(_dragHover ? AccentCyan : (_active ? ActiveCardBorder : CardBorder), _dragHover ? 2f : 1f);
             g.FillPath(fill, path);
+            g.DrawPath(border, path);
+        }
+    }
+
+    private sealed class ThumbnailPreviewBox : Control
+    {
+        private readonly Bitmap? _bitmap; // Owned by TrayWallpaperContext cache
+        private readonly bool _active;
+        private readonly int _radius;
+
+        public ThumbnailPreviewBox(Bitmap? bitmap, bool active, int radius)
+        {
+            _bitmap = bitmap;
+            _active = active;
+            _radius = radius;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = System.Drawing.Color.Transparent;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+            var r = new Rectangle(0, 0, Width - 1, Height - 1);
+            using var path = BuildRoundRect(r, _radius);
+            if (_bitmap != null && _active)
+            {
+                var prevClip = g.Clip;
+                g.SetClip(path);
+                g.DrawImage(_bitmap, new Rectangle(0, 0, Width, Height));
+                g.Clip = prevClip;
+            }
+            else
+            {
+                using var fill = new SolidBrush(System.Drawing.Color.FromArgb(16, 19, 28));
+                g.FillPath(fill, path);
+                using var glyphPen = new Pen(System.Drawing.Color.FromArgb(56, 66, 90), 1.3f);
+                int cx = Width / 2, cy = Height / 2;
+                g.DrawRectangle(glyphPen, cx - 8, cy - 5, 16, 10);
+            }
+
+            using var border = new Pen(_active ? System.Drawing.Color.FromArgb(62, 76, 108) : CardBorder, 1f);
             g.DrawPath(border, path);
         }
     }

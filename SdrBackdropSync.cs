@@ -109,6 +109,144 @@ internal static class SdrBackdropSync
         _cachedDevice = device;
     }
 
+    // Fast GPU BT.2390 tone-mapped SDR thumbnail for MonitorsForm cards (works for every HDR/EXR/UltraHDR/SDR format)
+    public static unsafe Bitmap RenderThumbnailBitmap(
+        ID3D11Device device,
+        ID3D11DeviceContext ctx,
+        ID3D11SamplerState sampler,
+        LoadedHdrImage img,
+        int outW,
+        int outH,
+        string scaleMode = "Fill")
+    {
+        outW = Math.Clamp(outW, 16, 384);
+        outH = Math.Clamp(outH, 16, 384);
+        EnsureShaders(device);
+
+        ComputeUvTransform(img.Width, img.Height, outW, outH, scaleMode,
+            out float uvScaleX, out float uvScaleY, out float uvOffsetX, out float uvOffsetY);
+
+        using var rtTex = device.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)outW,
+            Height = (uint)outH,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.RenderTarget
+        });
+        using var rtv = device.CreateRenderTargetView(rtTex);
+
+        using var staging = device.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)outW,
+            Height = (uint)outH,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Staging,
+            CPUAccessFlags = CpuAccessFlags.Read
+        });
+
+        Vector4 gmMin = Vector4.Zero, gmMax = Vector4.One, gmGamma = Vector4.One;
+        Vector4 gmOffSdr = new(1f / 64f), gmOffHdr = new(1f / 64f);
+        float gmBaseIsHdr = 0f;
+        float gmWeight = 1.0f;
+        if (img.Transfer == TransferFunction.UltraHdrGainMap && img.GainMapParams != null)
+        {
+            var g = img.GainMapParams;
+            gmMin = new Vector4(g.GainMapMin, 0f);
+            gmMax = new Vector4(g.GainMapMax, 0f);
+            gmGamma = new Vector4(g.Gamma, 1f);
+            gmOffSdr = new Vector4(g.OffsetSdr, 0f);
+            gmOffHdr = new Vector4(g.OffsetHdr, 0f);
+            gmBaseIsHdr = g.BaseRenditionIsHdr ? 1f : 0f;
+            gmWeight = g.BaseRenditionIsHdr ? 1.0f : 0.0f;
+        }
+
+        float srcMaxNits = img.EstimatedPeakNits > 250f ? img.EstimatedPeakNits : 1200f;
+        var tp = new ToneMapParams
+        {
+            UvScaleX = uvScaleX,
+            UvScaleY = uvScaleY,
+            UvOffsetX = uvOffsetX,
+            UvOffsetY = uvOffsetY,
+            Exposure = 1.0f,
+            TransferMode = (float)(int)img.Transfer,
+            PrimariesMode = (float)(int)img.Primaries,
+            UltraHdrBaseScRgb = 203.0f / 80.0f,
+            GmWeight = gmWeight,
+            GmBaseIsHdr = gmBaseIsHdr,
+            PeakNitsCap = 0f,
+            SrcMaxNits = srcMaxNits,
+            GmMin = gmMin,
+            GmMax = gmMax,
+            GmGamma = gmGamma,
+            GmOffsetSdr = gmOffSdr,
+            GmOffsetHdr = gmOffHdr
+        };
+
+        var mappedCb = ctx.Map(_cachedCb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+        Marshal.StructureToPtr(tp, mappedCb.DataPointer, false);
+        ctx.Unmap(_cachedCb!, 0);
+
+        ctx.OMSetRenderTargets(rtv);
+        ctx.RSSetViewport(new Viewport(0, 0, outW, outH, 0f, 1f));
+        ctx.ClearRenderTargetView(rtv, new Color4(0, 0, 0, 1));
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        ctx.IASetInputLayout(null);
+        ctx.VSSetShader(_cachedVs!);
+        ctx.VSSetConstantBuffer(0, _cachedCb!);
+        ctx.PSSetShader(_cachedPs!);
+        ctx.PSSetConstantBuffer(0, _cachedCb!);
+        ctx.PSSetShaderResource(0, img.MainSrv);
+        ctx.PSSetShaderResource(1, img.GainMapSrv ?? img.MainSrv);
+        ctx.PSSetSampler(0, sampler);
+        ctx.Draw(3, 0);
+        ctx.PSSetShaderResource(0, (ID3D11ShaderResourceView)null!);
+        ctx.PSSetShaderResource(1, (ID3D11ShaderResourceView)null!);
+        ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
+
+        ctx.CopyResource(staging, rtTex);
+
+        var bmp = new Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            var bmpData = bmp.LockBits(new Rectangle(0, 0, outW, outH), ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                var mapped = ctx.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                try
+                {
+                    int rowBytes = outW * 4;
+                    byte* srcBase = (byte*)mapped.DataPointer;
+                    byte* dstBase = (byte*)bmpData.Scan0;
+                    int srcPitch = (int)mapped.RowPitch;
+                    int dstPitch = bmpData.Stride;
+                    for (int y = 0; y < outH; y++)
+                        Buffer.MemoryCopy(srcBase + (long)y * srcPitch, dstBase + (long)y * dstPitch, rowBytes, rowBytes);
+                }
+                finally
+                {
+                    ctx.Unmap(staging, 0);
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bmpData);
+            }
+            return bmp;
+        }
+        catch
+        {
+            bmp.Dispose();
+            throw;
+        }
+    }
+
     public static unsafe void SyncBatchAsync(
         ID3D11Device device,
         ID3D11DeviceContext ctx,

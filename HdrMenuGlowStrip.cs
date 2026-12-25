@@ -10,6 +10,19 @@ using Vortice.Mathematics;
 
 namespace HdrJxrWallpaper;
 
+internal enum GlowTheme
+{
+    Rainbow = 0,     // Main tray menu
+    Gloam = 1,       // Gloam / MHC2 Gamma compensation
+    Brightness = 2,  // Brightness & OLED Care (Solar Gold / Amber)
+    Monitors = 3,    // Monitors submenu & Per-Monitor setup (OLED Cyan / Sapphire)
+    Scale = 4,       // Scale mode (Precision Emerald / Teal)
+    Slideshow = 5,   // Slideshow (Gallery Violet / Orchid)
+    Language = 6,    // Settings (Steel Azure / Pearl)
+    Night = 7,       // Night Mode (Midnight Indigo -> Twilight Violet -> Sunset Coral)
+    Diagnostics = 8  // Diagnostics & Updates (Cool Slate / Platinum Silver)
+}
+
 // Renders a genuine 10-bit FP16 scRGB DirectComposition HDR glowing accent strip
 // directly as a WS_CHILD at (0, 0, width, barH) inside ContextMenuStrip / ToolStripDropDown / Form.
 // Moves atomically with the host window, is clipped cleanly by Win11 rounded corners, and consumes 0 VRAM when closed.
@@ -19,7 +32,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
     private struct GlowParams
     {
         public float HdrScRgbBoost;
-        public float IsGloamTheme;
+        public float ThemeId;
         public float SdrWhiteScRgb;
         public float GammaComp;
     }
@@ -91,7 +104,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
         RegisterClassEx(ref wc);
     }
 
-    public void AttachToDropDown(ToolStripDropDown dropDown, bool isGloamTheme = false)
+    public void AttachToDropDown(ToolStripDropDown dropDown, GlowTheme theme = GlowTheme.Rainbow)
     {
         IntPtr lastHwnd = IntPtr.Zero;
 
@@ -113,7 +126,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             if (dropDown.IsDisposed || !dropDown.IsHandleCreated) return;
             lastHwnd = dropDown.Handle;
             int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
-            ShowOrUpdate(lastHwnd, dropDown.Width, barH, isGloamTheme);
+            ShowOrUpdate(lastHwnd, dropDown.Width, barH, theme);
         };
         dropDown.SizeChanged += (_, _) =>
         {
@@ -121,7 +134,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             {
                 lastHwnd = dropDown.Handle;
                 int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
-                ShowOrUpdate(lastHwnd, dropDown.Width, barH, isGloamTheme);
+                ShowOrUpdate(lastHwnd, dropDown.Width, barH, theme);
             }
         };
         dropDown.Closed += (_, _) => Cleanup();
@@ -129,7 +142,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
         dropDown.Disposed += (_, _) => Cleanup();
     }
 
-    public void AttachToForm(Form form, bool isGloamTheme = false)
+    public void AttachToForm(Form form, GlowTheme theme = GlowTheme.Monitors)
     {
         IntPtr lastHwnd = IntPtr.Zero;
         IntPtr lastHmon = IntPtr.Zero;
@@ -146,7 +159,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             lastHwnd = hwnd;
             lastHmon = hmon;
             int barH = Math.Max(3, (int)MathF.Round(3.0f * (form.DeviceDpi / 96.0f)));
-            ShowOrUpdate(hwnd, form.ClientSize.Width, barH, isGloamTheme);
+            ShowOrUpdate(hwnd, form.ClientSize.Width, barH, theme);
         }
 
         void Cleanup()
@@ -194,7 +207,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
         return true;
     }
 
-    private void ShowOrUpdate(IntPtr parentHwnd, int width, int height, bool isGloamTheme)
+    private void ShowOrUpdate(IntPtr parentHwnd, int width, int height, GlowTheme theme)
     {
         if (parentHwnd == IntPtr.Zero || width < 8 || height < 2) return;
 
@@ -228,7 +241,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
                 if (existing.Width == width && existing.Height == height && IsWindow(existing.Hwnd))
                 {
                     SetWindowPos(existing.Hwnd, IntPtr.Zero, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    RenderGlow(ctx, dcomp, existing, sdrWhiteScRgb, gammaComp, isGloamTheme);
+                    RenderGlow(ctx, dcomp, existing, sdrWhiteScRgb, gammaComp, theme);
                     return;
                 }
                 existing.Dispose();
@@ -298,7 +311,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             SetWindowPos(inst.Hwnd, IntPtr.Zero, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             try
             {
-                RenderGlow(ctx, dcomp, inst, sdrWhiteScRgb, gammaComp, isGloamTheme);
+                RenderGlow(ctx, dcomp, inst, sdrWhiteScRgb, gammaComp, theme);
                 _active[parentHwnd] = inst;
             }
             catch
@@ -325,14 +338,14 @@ internal sealed class HdrMenuGlowHost : IDisposable
         GlowInstance inst,
         float sdrWhiteScRgb,
         float gammaComp,
-        bool isGloam)
+        GlowTheme theme)
     {
-        // Tasteful luminous HDR pop (~1.42x brighter than SDR white, safely capped around ~680 nits so it never blinds in the dark)
-        float boost = Math.Clamp(sdrWhiteScRgb * 1.42f, 3.2f, 8.5f);
+        // Vivid luminous HDR pop (~1.85x brighter than SDR white, capped at ~1000 nits so colors stay saturated)
+        float boost = Math.Clamp(sdrWhiteScRgb * 1.85f, 4.2f, 12.5f);
         var gp = new GlowParams
         {
             HdrScRgbBoost = boost,
-            IsGloamTheme = isGloam ? 1.0f : 0.0f,
+            ThemeId = (float)(int)theme,
             SdrWhiteScRgb = sdrWhiteScRgb,
             GammaComp = gammaComp
         };

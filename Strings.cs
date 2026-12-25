@@ -34,12 +34,54 @@ internal static class Strings
     public static string BrightnessMenu => IsRu ? "Яркость и OLED-защита" : "Brightness && OLED Care";
     public static string BrightnessLabel => IsRu ? "Яркость / Exposure" : "Brightness / Exposure";
     public static string ResetBrightness => IsRu ? "Сбросить яркость (100%)" : "Reset brightness (100%)";
-    public static string PeakCapHeader => IsRu ? "Лимит пиков (OLED roll-off):" : "Peak Nits Cap (OLED roll-off):";
+    public static string PeakCapHeader => IsRu ? "Лимит пиков (HDR roll-off):" : "Peak Nits Cap (HDR roll-off):";
     public static string PeakCapOff => IsRu ? "Без ограничений (нативный HDR)" : "Unlimited (native HDR)";
+    public static string OledBlackout => IsRu ? "Черный экран (Blackout)" : "Pure Black (Blackout)";
+    public static string OledPixelShift => IsRu ? "OLED Pixel Shift (сдвиг ±6 px / 5 мин)" : "OLED Pixel Shift (±6 px / 5 min)";
+    public static string NightModeMenu => IsRu ? "Ночной режим..." : "Night Mode...";
+    public static string NightModeTitle => IsRu ? "Ночной режим" : "Night Mode";
+    public static string NightModeEnable => IsRu ? "Включить автоматический ночной режим" : "Enable automatic Night Mode";
+    public static string NightModeBySchedule => IsRu ? "По расписанию (фиксированные часы)" : "Fixed schedule (hours)";
+    public static string NightModeBySolar => IsRu ? "По закату и рассвету (координаты, оффлайн)" : "Sunrise / Sunset (coordinates, offline)";
+    public static string NightStartLabel => IsRu ? "Начало:" : "Start:";
+    public static string NightEndLabel => IsRu ? "Конец:" : "End:";
+    public static string LatitudeLabel => IsRu ? "Широта:" : "Lat:";
+    public static string LongitudeLabel => IsRu ? "Долгота:" : "Lon:";
+    public static string SolarTodayPrefix => IsRu ? "Сегодня" : "Today";
+    public static string SunriseWord => IsRu ? "рассвет" : "Sunrise";
+    public static string SunsetWord => IsRu ? "закат" : "Sunset";
+    public static string SolarPolarDay => IsRu ? "Полярный день (ночь не наступает)" : "Polar day (no sunset today)";
+    public static string SolarPolarNight => IsRu ? "Полярная ночь (постоянный ночной режим)" : "Polar night (night mode all day)";
+    public static string InvalidCoordsHint => IsRu ? "Введите широту (-90..90) и долготу (-180..180)" : "Enter latitude (-90..90) and longitude (-180..180)";
+    public static string InvalidTimeFormat => IsRu ? "Укажите время в формате ЧЧ:ММ (например, 22:00)." : "Please enter time as HH:MM (e.g. 22:00).";
+    public static string NightTransitionLabel => IsRu ? "Плавный переход:" : "Smooth transition:";
+    public static string NightExposureLabel => IsRu ? "Ночная яркость:" : "Night brightness:";
+    public static string NightPeakCapLabel => IsRu ? "Ночной лимит пиков:" : "Night Peak Nits Cap:";
+    public static string NightPeakKeepDay => IsRu ? "Как днем" : "Keep daytime cap";
+    public static string ApplyButton => IsRu ? "Применить" : "Apply";
+    public static string CancelButton => IsRu ? "Отмена" : "Cancel";
+    public static string NightTag => IsRu ? "ночь" : "night";
+    public static string BlackoutTag => IsRu ? "Черный экран" : "Blackout";
+    public static string GlobalHotkeys => IsRu ? "Горячие клавиши (Ctrl+Alt+B черный / Ctrl+Alt+N далее)" : "Global hotkeys (Ctrl+Alt+B blackout / Ctrl+Alt+N next)";
+    public static string DropHintShort => IsRu ? "Перетащите HDR-файл на карточку монитора" : "Drop an HDR file onto any monitor card";
+    public static string CheckUpdates => IsRu ? "Проверить обновления..." : "Check for updates...";
+    public static string CopyDiagnostics => IsRu ? "Копировать диагностику (для баг-репорта)" : "Copy diagnostics (for bug reports)";
+    public static string DiagnosticsCopied => IsRu
+        ? "Диагностика скопирована в буфер обмена (имя пользователя замаскировано)."
+        : "Diagnostics copied to clipboard (username sanitized).";
+    public static string UpdateUpToDate(string ver) => IsRu
+        ? $"У вас установлена последняя версия ({ver})."
+        : $"You are running the latest version ({ver}).";
+    public static string UpdateAvailable(string latest, string current) => IsRu
+        ? $"Доступна новая версия {latest} (установлена {current}).\n\nОткрыть страницу загрузки на GitHub?"
+        : $"A new version {latest} is available (current: {current}).\n\nOpen the GitHub Releases page?";
+    public static string UpdateCheckFailed(string err) => IsRu
+        ? $"Не удалось проверить обновления:\n{err}"
+        : $"Could not check for updates:\n{err}";
 
     public static string ScaleModeMenu => IsRu ? "Масштабирование" : "Scale mode";
     public static string ScaleFill => IsRu ? "Заполнение (Fill / кроп)" : "Fill (center crop)";
-    public static string ScaleFit => IsRu ? "Вписать целиком (Fit / OLED черный)" : "Fit (letterbox, OLED black)";
+    public static string ScaleFit => IsRu ? "Вписать целиком (Fit / черные поля)" : "Fit (letterbox, pure black)";
     public static string ScaleStretch => IsRu ? "Растянуть (Stretch)" : "Stretch";
 
     public static string MonitorMenu => IsRu ? "Мониторы" : "Monitors";
@@ -59,6 +101,9 @@ internal static class Strings
     public static string Gamma22 => IsRu ? "Компенсация Gamma 2.2 (для Gloam Gamma 2.2)" : "Gamma 2.2 compensation (for Gloam Gamma 2.2)";
     public static string Gamma24 => IsRu ? "Компенсация Gamma 2.4 (для Gloam Gamma 2.4)" : "Gamma 2.4 compensation (for Gloam Gamma 2.4)";
     public static string LanguageMenu => IsRu ? "Язык" : "Language";
+    public static string LanguageHeader => IsRu ? "Язык интерфейса:" : "Interface language:";
+    public static string SettingsMenu => IsRu ? "Настройки" : "Settings";
+    public static string DiagnosticsMenu => IsRu ? "Диагностика и обновления" : "Diagnostics && Updates";
     public static string LanguageAuto => IsRu ? "Авто (язык Windows)" : "Auto (Windows language)";
     public static string SyncBackdrop => IsRu ? "Фон панели задач (Mica / Acrylic)" : "Sync taskbar blur (Mica / Acrylic)";
     public static string RestoreOnExit => IsRu ? "Восстанавливать обои Windows при выходе" : "Restore Windows wallpaper on exit";
@@ -74,8 +119,8 @@ internal static class Strings
     public static string FolderDialogTitle => IsRu ? "Выберите папку с HDR-обоями для слайд-шоу" : "Select folder with HDR wallpapers for slideshow";
     public static string NoImagesInFolder => IsRu ? "В выбранной папке не найдено поддерживаемых изображений." : "No supported image files found in the selected folder.";
     public static string DialogFilter => IsRu
-        ? "HDR-изображения (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|Все файлы (*.*)|*.*"
-        : "HDR Images (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|All Files (*.*)|*.*";
+        ? "HDR-изображения (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.exr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.exr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|Все файлы (*.*)|*.*"
+        : "HDR Images (*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.exr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff)|*.jxr;*.wdp;*.hdp;*.png;*.avif;*.heic;*.heif;*.hif;*.jxl;*.hdr;*.exr;*.jpg;*.jpeg;*.webp;*.tif;*.tiff|All Files (*.*)|*.*";
 
     public static string LoadErrorPrefix => IsRu ? "Не удалось загрузить файл:" : "Failed to load image:";
     public static string FirstRunBalloon => IsRu

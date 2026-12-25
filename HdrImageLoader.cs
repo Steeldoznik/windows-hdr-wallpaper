@@ -82,6 +82,8 @@ internal static class HdrImageLoader
         string ext = Path.GetExtension(path).ToLowerInvariant();
         if (ext == ".hdr")
             return LoadRadianceHdr(device, ctx, path);
+        if (ext == ".exr")
+            return LoadOpenExr(device, ctx, path);
 
         if (ext == ".jpg" || ext == ".jpeg")
         {
@@ -1146,6 +1148,30 @@ internal static class HdrImageLoader
         ColorPrimaries.DisplayP3 => "P3",
         _ => "BT.709"
     };
+
+    private static unsafe LoadedHdrImage LoadOpenExr(ID3D11Device device, ID3D11DeviceContext ctx, string path)
+    {
+        var exr = OpenExrDecoder.Decode(path);
+        ValidateDimensions(exr.Width, exr.Height, 8, out uint stride, out _);
+
+        fixed (ushort* pPixels = exr.RgbaHalfPixels)
+        {
+            var (tex, srv) = CreateMipmappedTexture(device, ctx, exr.Width, exr.Height, stride, Format.R16G16B16A16_Float, (IntPtr)pPixels);
+            string tag = FormatShortTag(TransferFunction.LinearScRgb, exr.Primaries, exr.PeakNits);
+            return new LoadedHdrImage
+            {
+                MainTexture = tex,
+                MainSrv = srv,
+                Width = exr.Width,
+                Height = exr.Height,
+                Primaries = exr.Primaries,
+                Transfer = TransferFunction.LinearScRgb,
+                EstimatedPeakNits = exr.PeakNits,
+                ShortTag = tag,
+                Description = $"{Path.GetFileName(path)} ({exr.Width}x{exr.Height}, EXR-{exr.CompressionName}/{PrimariesLabel(exr.Primaries)} ~{exr.PeakNits:F0} nits)"
+            };
+        }
+    }
 
     private static string FormatShortTag(TransferFunction tf, ColorPrimaries cp, float peakNits)
     {
