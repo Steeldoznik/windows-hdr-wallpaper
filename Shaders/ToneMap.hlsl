@@ -3,7 +3,7 @@ cbuffer Params : register(b0) {
     float2 uvOffset;
     float exposure;
     float transferMode;   // 0=LinearScRgb, 1=sRGB, 2=PQ, 3=HLG, 4=UltraHDR
-    float primariesMode;  // 0=BT.709, 1=BT.2020, 2=DisplayP3
+    float primariesMode;  // 0=BT.709, 1=BT.2020, 2=DisplayP3, 3=ACEScg (AP1)
     float ultraHdrBaseScRgb;
     float gmWeight;
     float gmBaseIsHdr;
@@ -14,6 +14,7 @@ cbuffer Params : register(b0) {
     float4 gmGamma;
     float4 gmOffsetSdr;
     float4 gmOffsetHdr;
+    float4 extraParams;   // x=isLimitedRange (0/1), y=reserved, z=isPreLinearized (0/1), w=reserved
 };
 
 struct VSOut {
@@ -44,6 +45,12 @@ float3 LinearToSrgb(float3 c) {
     float3 lo = c * 12.92;
     float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
     return lerp(hi, lo, step(c, 0.0031308));
+}
+
+float3 ExpandLimitedRange(float3 raw, float tMode) {
+    const float lo = 16.0 / 255.0;
+    float hi = (tMode >= 1.5 && tMode < 3.5) ? (940.0 / 1023.0) : (235.0 / 255.0);
+    return saturate((raw - lo) / (hi - lo));
 }
 
 float LinearToPQScalar(float nits) {
@@ -82,18 +89,23 @@ float3 PqToScRgb(float3 pq) {
     return pow(num / den, 1.0 / m1) * 125.0;
 }
 
-float3 HlgToScRgb(float3 hlg, float pMode) {
-    const float a = 0.17883277;
-    const float b = 0.28466892;
-    const float c = 0.55991073;
-    float3 lo = (hlg * hlg) / 3.0;
-    float3 hi = (exp((hlg - c) / a) + b) / 12.0;
-    float3 scene = lerp(hi, lo, step(hlg, 0.5));
+float3 HlgToScRgb(float3 hlgOrScene, float pMode, bool preLinearized) {
+    float3 scene;
+    if (preLinearized) {
+        scene = max(hlgOrScene, 0.0);
+    } else {
+        const float a = 0.17883277;
+        const float b = 0.28466892;
+        const float c = 0.55991073;
+        float3 lo = (hlgOrScene * hlgOrScene) / 3.0;
+        float3 hi = (exp((hlgOrScene - c) / a) + b) / 12.0;
+        scene = lerp(hi, lo, step(hlgOrScene, 0.5));
+    }
 
     float3 lumaCoeff;
     if (pMode > 0.5 && pMode < 1.5)
         lumaCoeff = float3(0.2627, 0.6780, 0.0593);       // BT.2020
-    else if (pMode >= 1.5)
+    else if (pMode >= 1.5 && pMode < 2.5)
         lumaCoeff = float3(0.2289746, 0.6917385, 0.0792869); // Display P3 D65
     else
         lumaCoeff = float3(0.2126, 0.7152, 0.0722);       // BT.709
@@ -112,6 +124,12 @@ static const float3x3 P3_TO_BT709 = float3x3(
      1.2249401, -0.2249401,  0.0000000,
     -0.0420569,  1.0420569,  0.0000000,
     -0.0196376, -0.0786361,  1.0982737
+);
+
+static const float3x3 ACESCG_TO_BT709 = float3x3(
+     1.7050510, -0.6217921, -0.0832589,
+    -0.1302564,  1.1408047, -0.0105483,
+    -0.0240034, -0.1289690,  1.1529723
 );
 
 float BT2390(float nits, float peakSrc) {
@@ -138,7 +156,14 @@ float4 PSMain(VSOut i) : SV_Target {
         return float4(0, 0, 0, 1);
     }
 
+    bool isLimitedRange = (extraParams.x > 0.5);
+    bool isPreLinearized = (extraParams.z > 0.5);
+
     float3 raw = srcTex.Sample(linSamp, i.uv).rgb;
+    if (isLimitedRange && !isPreLinearized && transferMode >= 0.5 && transferMode < 3.5) {
+        raw = ExpandLimitedRange(raw, transferMode);
+    }
+
     float3 c;
     bool alreadySdrRange = false;
 
@@ -146,31 +171,47 @@ float4 PSMain(VSOut i) : SV_Target {
         c = raw;
     } else if (transferMode < 1.5) {
         // Wide-gamut sRGB (e.g. Display P3 / BT.2020) still needs primaries conversion below
-        c = SrgbToLinear(saturate(raw));
+        c = isPreLinearized ? max(raw, 0.0) : SrgbToLinear(saturate(raw));
         alreadySdrRange = true;
     } else if (transferMode < 2.5) {
-        c = PqToScRgb(saturate(raw));
+        c = isPreLinearized ? max(raw, 0.0) : PqToScRgb(saturate(raw));
     } else if (transferMode < 3.5) {
-        c = HlgToScRgb(saturate(raw), primariesMode);
+        c = HlgToScRgb(isPreLinearized ? raw : saturate(raw), primariesMode, isPreLinearized);
     } else {
-        float3 baseLin = SrgbToLinear(saturate(raw));
-        if (gmBaseIsHdr < 0.5 && gmWeight <= 0.001) {
+        // Ultra HDR Gain Map (ISO 21496-1 / canonicalized Google hdrgm)
+        // gmMin/gmMax are in base -> alternate direction; gmOffsetSdr = offsetBase, gmOffsetHdr = offsetAlt
+        float3 baseLin = isPreLinearized ? max(raw, 0.0) : SrgbToLinear(saturate(raw));
+        float w = (gmBaseIsHdr > 0.5) ? (1.0 - gmWeight) : gmWeight;
+        if (gmBaseIsHdr < 0.5 && w <= 0.001) {
             // Use the authored SDR base rendition of Ultra HDR directly
             c = baseLin;
             alreadySdrRange = true;
-        } else {
+        } else if (gmBaseIsHdr > 0.5 && gmWeight <= 0.001) {
+            // Reconstruct the authored SDR alternate rendition directly (w = 1.0)
             float3 gVal = saturate(gainTex.Sample(linSamp, i.uv).rgb);
             float3 logBoost = lerp(gmMin.rgb, gmMax.rgb, pow(max(gVal, 0.0), 1.0 / max(gmGamma.rgb, 0.01)));
-            float w = (gmBaseIsHdr > 0.5) ? (gmWeight - 1.0) : gmWeight;
-            float3 hdrLin = (baseLin + gmOffsetSdr.rgb) * exp2(logBoost * w) - gmOffsetHdr.rgb;
-            c = max(hdrLin, 0.0) * ultraHdrBaseScRgb;
+            float3 sdrLin = (baseLin + gmOffsetSdr.rgb) * exp2(logBoost) - gmOffsetHdr.rgb;
+            c = max(sdrLin, 0.0);
+            alreadySdrRange = true;
+        } else {
+            float3 outLin;
+            if (w <= 0.001) {
+                outLin = baseLin;
+            } else {
+                float3 gVal = saturate(gainTex.Sample(linSamp, i.uv).rgb);
+                float3 logBoost = lerp(gmMin.rgb, gmMax.rgb, pow(max(gVal, 0.0), 1.0 / max(gmGamma.rgb, 0.01)));
+                outLin = (baseLin + gmOffsetSdr.rgb) * exp2(logBoost * w) - gmOffsetHdr.rgb;
+            }
+            c = max(outLin, 0.0) * ultraHdrBaseScRgb;
         }
     }
 
     if (primariesMode > 0.5 && primariesMode < 1.5) {
         c = mul(BT2020_TO_BT709, c);
-    } else if (primariesMode >= 1.5) {
+    } else if (primariesMode >= 1.5 && primariesMode < 2.5) {
         c = mul(P3_TO_BT709, c);
+    } else if (primariesMode >= 2.5) {
+        c = mul(ACESCG_TO_BT709, c);
     }
 
     c *= exposure;

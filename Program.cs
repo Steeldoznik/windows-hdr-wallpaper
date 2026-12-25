@@ -16,6 +16,7 @@ using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -34,6 +35,9 @@ internal sealed class MonitorWallpaperConfig
     public string ImagePath { get; set; } = "";
     public string? ScaleMode { get; set; }
     public string? GammaCompensation { get; set; }
+    public float? Exposure { get; set; }
+    public float? PeakNitsCap { get; set; }
+    public string? SlideshowFolder { get; set; }
 }
 
 internal sealed class AppConfig
@@ -68,7 +72,13 @@ internal sealed class AppConfig
     public bool PauseInFullscreen { get; set; } = true;
     // OLED Pixel Shift anti-burn-in micro-orbit (±6 px every 5 minutes)
     public bool PixelShiftEnabled { get; set; } = false;
-    // Optional global hotkeys (Ctrl+Alt+B blackout, Ctrl+Alt+N next wallpaper)
+    // OLED Idle Blackout screensaver timeout in minutes (0 = Off, 5 / 10 / 15 / 30)
+    public int IdleBlackoutMinutes { get; set; } = 0;
+    // "FullScreen" (pure 0.0 OLED curtain covering windows, icons & taskbar) or "Wallpaper" (wallpaper layer only)
+    public string BlackoutScope { get; set; } = "FullScreen";
+    // Optionally sync pure black SDR taskbar backdrop (Mica/Acrylic) during Wallpaper-only Blackout
+    public bool SyncBlackoutBackdrop { get; set; } = true;
+    // Optional global hotkeys (Ctrl+Shift+Alt+B blackout, Ctrl+Shift+Alt+N next wallpaper)
     public bool GlobalHotkeysEnabled { get; set; } = false;
     // OLED Night Mode (fixed hours or offline NOAA sunrise/sunset by coordinates)
     public bool NightModeEnabled { get; set; } = false;
@@ -96,6 +106,111 @@ internal sealed class MonitorTarget
 
 internal readonly record struct DesktopHostInfo(IntPtr HostHwnd, IntPtr InsertAfterHwnd, IntPtr ChildWorkerWHwnd, bool IsRaised24H2);
 
+internal static class EngineMath
+{
+    // 16-step ±6 px orbital micro-shift pattern for OLED anti-burn-in
+    public static readonly (float dx, float dy)[] PixelShiftOrbit =
+    {
+        (0, 0), (3, 0), (6, 0), (6, 3),
+        (6, 6), (3, 6), (0, 6), (-3, 6),
+        (-6, 6), (-6, 3), (-6, 0), (-6, -3),
+        (-6, -6), (-3, -6), (0, -6), (3, -6)
+    };
+    public const float MaxPixelShiftPx = 6.0f;
+
+    public static void ApplyPixelShift(
+        float scaleX, float scaleY, float offsetX, float offsetY,
+        float dstW, float dstH, string scaleMode, int step,
+        out float outScaleX, out float outScaleY, out float outOffsetX, out float outOffsetY)
+    {
+        // Uniform scale preserves exact aspect ratio; Fill/Stretch overscan slightly (zero black edge leak),
+        // while Fit underscans slightly into pure OLED black margin (zero cropping of image content).
+        float safeW = Math.Max(100f, dstW);
+        float safeH = Math.Max(100f, dstH);
+        int orbitIdx = ((step % PixelShiftOrbit.Length) + PixelShiftOrbit.Length) % PixelShiftOrbit.Length;
+        var (dx, dy) = PixelShiftOrbit[orbitIdx];
+        bool isFit = string.Equals(scaleMode, "Fit", StringComparison.OrdinalIgnoreCase);
+
+        float s;
+        if (isFit)
+        {
+            float invSx = safeW / Math.Max(100f, safeW - 2.0f * MaxPixelShiftPx);
+            float invSy = safeH / Math.Max(100f, safeH - 2.0f * MaxPixelShiftPx);
+            s = MathF.Max(invSx, invSy);
+        }
+        else
+        {
+            float sx = 1.0f / (1.0f + (2.0f * MaxPixelShiftPx) / safeW);
+            float sy = 1.0f / (1.0f + (2.0f * MaxPixelShiftPx) / safeH);
+            s = MathF.Min(sx, sy);
+        }
+
+        outScaleX = scaleX * s;
+        outScaleY = scaleY * s;
+        outOffsetX = offsetX + scaleX * (1.0f - s) * 0.5f - (dx / safeW) * outScaleX;
+        outOffsetY = offsetY + scaleY * (1.0f - s) * 0.5f - (dy / safeH) * outScaleY;
+    }
+
+    public static float ComputeEffectiveExposure(
+        AppConfig cfg,
+        MonitorWallpaperConfig? monCfg,
+        float nightBlend,
+        float? previewNightExposure = null)
+    {
+        float dayExp = monCfg?.Exposure ?? cfg.Exposure;
+        if (previewNightExposure.HasValue)
+        {
+            if (monCfg?.Exposure == null)
+                return Math.Clamp(previewNightExposure.Value, 0.05f, 1.50f);
+            float factor = cfg.Exposure > 0.01f
+                ? Math.Clamp(previewNightExposure.Value / cfg.Exposure, 0.05f, 1.50f)
+                : previewNightExposure.Value;
+            return Math.Clamp(dayExp * factor, 0.05f, 1.50f);
+        }
+
+        if (!cfg.NightModeEnabled || nightBlend <= 0.001f)
+            return dayExp;
+
+        if (monCfg?.Exposure == null)
+            return cfg.Exposure + (cfg.NightExposure - cfg.Exposure) * nightBlend;
+
+        float nightFactor = cfg.Exposure > 0.01f
+            ? Math.Clamp(cfg.NightExposure / cfg.Exposure, 0.05f, 1.50f)
+            : cfg.NightExposure;
+        float monNightExp = Math.Clamp(dayExp * nightFactor, 0.05f, 1.50f);
+        return dayExp + (monNightExp - dayExp) * nightBlend;
+    }
+
+    public static float ComputeEffectivePeakNitsCap(
+        AppConfig cfg,
+        MonitorWallpaperConfig? monCfg,
+        float nightBlend,
+        float? previewNightPeakCap = null)
+    {
+        float dayCap = monCfg?.PeakNitsCap ?? cfg.PeakNitsCap;
+        float nightCap = previewNightPeakCap ?? (cfg.NightModeEnabled ? cfg.NightPeakNitsCap : 0f);
+        float blend = previewNightPeakCap.HasValue ? 1.0f : (cfg.NightModeEnabled ? nightBlend : 0f);
+
+        if (blend <= 0.001f || nightCap <= 0f)
+            return dayCap;
+
+        if (dayCap > 0f)
+        {
+            // Never let Night Mode raise a monitor's stricter individual Peak Nits Cap
+            float targetNightCap = MathF.Min(dayCap, nightCap);
+            if (blend >= 0.999f)
+                return targetNightCap;
+            return dayCap + (targetNightCap - dayCap) * blend;
+        }
+
+        if (blend >= 0.999f)
+            return nightCap;
+
+        const float rampStart = 1500f;
+        return rampStart + (nightCap - rampStart) * blend;
+    }
+}
+
 internal static class Program
 {
     private const string AppName = "HdrJxrWallpaper";
@@ -120,7 +235,7 @@ internal static class Program
     internal static string GetAppVersionString()
     {
         var ver = typeof(Program).Assembly.GetName().Version;
-        return ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.3.0";
+        return ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.4.0";
     }
 
     [STAThread]
@@ -140,6 +255,9 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => Log($"UI ThreadException: {e.Exception}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log($"UnhandledException: {e.ExceptionObject}");
 
         var config = LoadConfig();
         if (ApplyCliOverrides(config, args, out _, out _, out var perMonCmd))
@@ -443,12 +561,13 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         public float PeakNitsCap;
         public float OutputMode;
         public float DisplayMaxNits;
-        public float Pad0;
+        public float SrcMaxNits;
         public Vector4 GmMin;
         public Vector4 GmMax;
         public Vector4 GmGamma;
         public Vector4 GmOffsetSdr;
         public Vector4 GmOffsetHdr;
+        public Vector4 ExtraParams;
     }
 
     private enum SurfaceOutputMode
@@ -526,17 +645,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 Native.PostMessage(Handle, WM_APP_INVOKE, IntPtr.Zero, IntPtr.Zero);
         }
 
-        public void UpdateHotkeys(bool enabled)
+        public (bool okB, bool okN) UpdateHotkeys(bool enabled)
         {
-            if (Handle == IntPtr.Zero) return;
+            if (Handle == IntPtr.Zero) return (false, false);
             Native.UnregisterHotKey(Handle, 1);
             Native.UnregisterHotKey(Handle, 2);
-            if (!enabled) return;
+            if (!enabled) return (true, true);
 
-            uint mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
+            uint mods = Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_ALT | Native.MOD_NOREPEAT;
             bool okB = Native.RegisterHotKey(Handle, 1, mods, (uint)Keys.B);
             bool okN = Native.RegisterHotKey(Handle, 2, mods, (uint)Keys.N);
-            Program.Log($"Global hotkeys registered: Ctrl+Alt+B={okB}, Ctrl+Alt+N={okN}");
+            Program.Log($"Global hotkeys registered: Ctrl+Shift+Alt+B={okB}, Ctrl+Shift+Alt+N={okN}");
+            return (okB, okN);
         }
 
         protected override void WndProc(ref Message m)
@@ -576,13 +696,19 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _chooseFileItem;
     private readonly ToolStripMenuItem _slideshowMenu;
+    private readonly ToolStripMenuItem _blackoutRootItem;
     private readonly ToolStripMenuItem _brightnessMenu;
     private readonly HdrBrightnessSliderControl _brightnessSlider;
     private readonly ToolStripControlHost _sliderHost;
+    private readonly IdleBlackoutSelectorControl _idleBlackoutSelector;
+    private readonly ToolStripControlHost _idleBlackoutHost;
     private readonly MenuTopSpacerItem _brightnessTopSpacer;
     private readonly ToolStripMenuItem _scaleModeMenu;
     private readonly ToolStripMenuItem _monitorMenu;
-    private readonly ToolStripMenuItem _gammaMenu;
+    private readonly ToolStripMenuItem _gammaHeaderItem;
+    private readonly ToolStripMenuItem _gammaOffItem;
+    private readonly ToolStripMenuItem _gamma22Item;
+    private readonly ToolStripMenuItem _gamma24Item;
     private readonly ToolStripMenuItem _settingsMenu;
     private readonly ToolStripMenuItem _diagnosticsMenu;
     private readonly ToolStripMenuItem _langHeaderItem;
@@ -606,27 +732,23 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _cacheEvictTimer;
     private readonly System.Windows.Forms.Timer _nightModeTimer;
     private readonly System.Windows.Forms.Timer _pixelShiftTimer;
+    private readonly System.Windows.Forms.Timer _idleBlackoutTimer;
     private readonly CancellationTokenSource _ipcCts = new();
     private readonly Random _rng = new();
     private readonly Queue<string> _shuffleBag = new();
     private string _shuffleBagFolder = "";
-    private bool _oledBlackout;
+    private bool _manualBlackout;
+    private bool _idleBlackout;
+    private bool IsBlackoutActive => _manualBlackout || _idleBlackout;
+    private bool _hdrTestPatternActive;
+    private (float exposure, float peakCap)? _nightPreviewOverride;
     private float _currentNightBlend;
     private int _pixelShiftStep;
     private bool _checkingUpdates;
 
-    // 16-step ±6 px orbital micro-shift pattern for OLED anti-burn-in
-    private static readonly (float dx, float dy)[] PixelShiftOrbit =
-    {
-        (0, 0), (3, 0), (6, 0), (6, 3),
-        (6, 6), (3, 6), (0, 6), (-3, 6),
-        (-6, 6), (-6, 3), (-6, 0), (-6, -3),
-        (-6, -6), (-3, -6), (0, -6), (3, -6)
-    };
-    private const float MaxPixelShiftPx = 6.0f;
-
     // Small SDR thumbnail cache for MonitorsForm cards (~50 KB each, capped at 16 entries)
     private readonly Dictionary<string, Bitmap> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Bitmap> _retiredThumbnails = new();
     private NightModeForm? _nightModeForm;
 
     private readonly Native.WndProcDelegate _wndProcDelegate;
@@ -668,21 +790,35 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         {
             _rebuildTimer.Stop();
             Program.Log("Debounced rebuild triggered (display/power/shell event)");
-            RebuildSurfaces();
+            try
+            {
+                RebuildSurfaces();
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"Debounced rebuild error: {ex.Message}");
+            }
         };
 
         _eventWatcher = new EventWatcherWindow(ScheduleRebuildOnUiThread, OnGlobalHotkey);
-        _eventWatcher.UpdateHotkeys(_config.GlobalHotkeysEnabled);
         SystemEvents.DisplaySettingsChanged += OnSystemEvent;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
         _watchdogTimer = new System.Windows.Forms.Timer { Interval = 15000 };
-        _watchdogTimer.Tick += (_, _) => CheckWorkerWAndSdrHealth();
+        _watchdogTimer.Tick += (_, _) =>
+        {
+            try { CheckWorkerWAndSdrHealth(); }
+            catch (Exception ex) { Program.Log($"Watchdog tick error: {ex.Message}"); }
+        };
         _watchdogTimer.Start();
 
         _slideshowTimer = new System.Windows.Forms.Timer();
-        _slideshowTimer.Tick += (_, _) => OnSlideshowTimerTick();
+        _slideshowTimer.Tick += (_, _) =>
+        {
+            try { OnSlideshowTimerTick(); }
+            catch (Exception ex) { Program.Log($"Slideshow tick error: {ex.Message}"); }
+        };
 
         // Evicts decoded source textures + mipmaps from GPU VRAM after 45s of idle (SwapChains keep displaying at 0% GPU)
         _cacheEvictTimer = new System.Windows.Forms.Timer { Interval = 45000 };
@@ -690,19 +826,35 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         _currentNightBlend = NightModeCalculator.ComputeNightBlend(_config, DateTime.Now);
         _nightModeTimer = new System.Windows.Forms.Timer { Interval = 60000 };
-        _nightModeTimer.Tick += (_, _) => OnNightModeTimerTick();
+        _nightModeTimer.Tick += (_, _) =>
+        {
+            try { OnNightModeTimerTick(); }
+            catch (Exception ex) { Program.Log($"NightMode tick error: {ex.Message}"); }
+        };
         _nightModeTimer.Start();
 
         _pixelShiftTimer = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
-        _pixelShiftTimer.Tick += (_, _) => OnPixelShiftTimerTick();
+        _pixelShiftTimer.Tick += (_, _) =>
+        {
+            try { OnPixelShiftTimerTick(); }
+            catch (Exception ex) { Program.Log($"PixelShift tick error: {ex.Message}"); }
+        };
         if (_config.PixelShiftEnabled)
             _pixelShiftTimer.Start();
+
+        _idleBlackoutTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+        _idleBlackoutTimer.Tick += (_, _) =>
+        {
+            try { OnIdleBlackoutTick(); }
+            catch (Exception ex) { Program.Log($"IdleBlackout tick error: {ex.Message}"); }
+        };
+        if (_config.IdleBlackoutMinutes > 0)
+            _idleBlackoutTimer.Start();
 
         _iconHandle = LoadAppIcon();
         _statusItem = new ToolStripMenuItem(Strings.StatusInit) { Enabled = false };
         _monitorMenu = new ToolStripMenuItem(Strings.MonitorMenu);
         _scaleModeMenu = new ToolStripMenuItem(Strings.ScaleModeMenu);
-        _gammaMenu = new ToolStripMenuItem(Strings.GammaMenu);
         _settingsMenu = new ToolStripMenuItem(Strings.SettingsMenu);
         _diagnosticsMenu = new ToolStripMenuItem(Strings.DiagnosticsMenu);
         _slideshowMenu = new ToolStripMenuItem(Strings.SlideshowMenu);
@@ -718,7 +870,6 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         DarkHdrMenuRenderer.StyleDropDown(_monitorMenu.DropDown, GlowTheme.Monitors);
         DarkHdrMenuRenderer.StyleDropDown(_scaleModeMenu.DropDown, GlowTheme.Scale);
-        DarkHdrMenuRenderer.StyleDropDown(_gammaMenu.DropDown, GlowTheme.Gloam);
         DarkHdrMenuRenderer.StyleDropDown(_settingsMenu.DropDown, GlowTheme.Language);
         DarkHdrMenuRenderer.StyleDropDown(_diagnosticsMenu.DropDown, GlowTheme.Diagnostics);
         DarkHdrMenuRenderer.StyleDropDown(_slideshowMenu.DropDown, GlowTheme.Slideshow);
@@ -726,7 +877,6 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         _menuGlowHost.AttachToDropDown(_monitorMenu.DropDown, GlowTheme.Monitors);
         _menuGlowHost.AttachToDropDown(_scaleModeMenu.DropDown, GlowTheme.Scale);
-        _menuGlowHost.AttachToDropDown(_gammaMenu.DropDown, GlowTheme.Gloam);
         _menuGlowHost.AttachToDropDown(_settingsMenu.DropDown, GlowTheme.Language);
         _menuGlowHost.AttachToDropDown(_diagnosticsMenu.DropDown, GlowTheme.Diagnostics);
         _menuGlowHost.AttachToDropDown(_slideshowMenu.DropDown, GlowTheme.Slideshow);
@@ -736,20 +886,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             GetEffectiveExposure(),
             onLiveChange: exp =>
             {
-                if (_oledBlackout) _oledBlackout = false;
-                if (_config.NightModeEnabled && _currentNightBlend >= 0.5f)
-                    _config.NightExposure = Math.Clamp(exp, 0.1f, 1.0f);
-                else
-                    _config.Exposure = exp;
+                if (IsBlackoutActive) ClearBlackoutFlags();
+                ApplySliderExposure(exp);
                 RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
             },
             onCommit: exp =>
             {
-                if (_oledBlackout) _oledBlackout = false;
-                if (_config.NightModeEnabled && _currentNightBlend >= 0.5f)
-                    _config.NightExposure = Math.Clamp(exp, 0.1f, 1.0f);
-                else
-                    _config.Exposure = exp;
+                if (IsBlackoutActive) ClearBlackoutFlags();
+                ApplySliderExposure(exp);
                 Program.SaveConfig(_config);
                 Program.Log($"Exposure set to {(int)MathF.Round(GetEffectiveExposure() * 100f)}% (NightBlend={_currentNightBlend:F2})");
                 SyncSdrBackdropIfEnabled();
@@ -761,6 +905,28 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             Padding = Padding.Empty,
             AutoSize = false,
             Size = _brightnessSlider.Size
+        };
+        _idleBlackoutSelector = new IdleBlackoutSelectorControl(_config.IdleBlackoutMinutes, mins =>
+        {
+            _config.IdleBlackoutMinutes = mins;
+            Program.SaveConfig(_config);
+            UpdateIdleBlackoutTimer();
+        });
+        _idleBlackoutHost = new ToolStripControlHost(_idleBlackoutSelector)
+        {
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            AutoSize = false,
+            Size = _idleBlackoutSelector.Size
+        };
+        _brightnessMenu.DropDown.Opening += (_, _) =>
+        {
+            float scale = DarkHdrMenuRenderer.GetTargetDpiScale(_brightnessMenu.DropDown);
+            _brightnessTopSpacer.UpdateScale(scale);
+            _brightnessSlider.UpdateScaledSize(scale);
+            _sliderHost.Size = _brightnessSlider.Size;
+            _idleBlackoutSelector.UpdateScaledSize(scale);
+            _idleBlackoutHost.Size = _idleBlackoutSelector.Size;
         };
 
         _syncBackdropItem = new ToolStripMenuItem(Strings.SyncBackdrop)
@@ -808,7 +974,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         {
             _config.GlobalHotkeysEnabled = !_config.GlobalHotkeysEnabled;
             _hotkeysItem.Checked = _config.GlobalHotkeysEnabled;
-            _eventWatcher.UpdateHotkeys(_config.GlobalHotkeysEnabled);
+            ApplyHotkeysWithWarning(_config.GlobalHotkeysEnabled, notifyOnFailure: true);
             Program.SaveConfig(_config);
         };
 
@@ -826,6 +992,9 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _chooseFileItem = new ToolStripMenuItem(Strings.ChooseFile);
         _chooseFileItem.Click += (_, _) => ChooseNewImage();
 
+        _blackoutRootItem = new ToolStripMenuItem(Strings.OledBlackout);
+        _blackoutRootItem.Click += (_, _) => ToggleOledBlackout();
+
         _reattachItem = new ToolStripMenuItem(Strings.Reattach);
         _reattachItem.Click += (_, _) => RebuildSurfaces(syncBackdrop: true);
 
@@ -842,6 +1011,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             catch { }
         };
 
+        _gammaHeaderItem = new ToolStripMenuItem(Strings.GammaHeader) { Enabled = false };
+        _gammaOffItem = new ToolStripMenuItem(Strings.GammaOff);
+        _gammaOffItem.Click += (_, _) => SetGlobalGammaCompensation("Off");
+        _gamma22Item = new ToolStripMenuItem(Strings.Gamma22);
+        _gamma22Item.Click += (_, _) => SetGlobalGammaCompensation("Gamma22");
+        _gamma24Item = new ToolStripMenuItem(Strings.Gamma24);
+        _gamma24Item.Click += (_, _) => SetGlobalGammaCompensation("Gamma24");
+
         _langHeaderItem = new ToolStripMenuItem(Strings.LanguageHeader) { Enabled = false };
         _langAutoItem = new ToolStripMenuItem(Strings.LanguageAuto);
         _langAutoItem.Click += (_, _) => SetLanguageOverride("Auto");
@@ -855,6 +1032,11 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _settingsMenu.DropDownItems.Add(_restoreOnExitItem);
         _settingsMenu.DropDownItems.Add(_contextMenuItem);
         _settingsMenu.DropDownItems.Add(_hotkeysItem);
+        _settingsMenu.DropDownItems.Add(new ToolStripSeparator());
+        _settingsMenu.DropDownItems.Add(_gammaHeaderItem);
+        _settingsMenu.DropDownItems.Add(_gammaOffItem);
+        _settingsMenu.DropDownItems.Add(_gamma22Item);
+        _settingsMenu.DropDownItems.Add(_gamma24Item);
         _settingsMenu.DropDownItems.Add(new ToolStripSeparator());
         _settingsMenu.DropDownItems.Add(_langHeaderItem);
         _settingsMenu.DropDownItems.Add(_langAutoItem);
@@ -878,11 +1060,11 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(_chooseFileItem);
         _contextMenu.Items.Add(_slideshowMenu);
+        _contextMenu.Items.Add(_blackoutRootItem);
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(_brightnessMenu);
         _contextMenu.Items.Add(_monitorMenu);
         _contextMenu.Items.Add(_scaleModeMenu);
-        _contextMenu.Items.Add(_gammaMenu);
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(_settingsMenu);
         _contextMenu.Items.Add(_diagnosticsMenu);
@@ -898,8 +1080,19 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         };
         _trayIcon.DoubleClick += (_, _) => ChooseNewImage();
 
+        if (_config.GlobalHotkeysEnabled)
+            ApplyHotkeysWithWarning(true, notifyOnFailure: true);
+
         StartIpcServer();
-        InitializeGraphics();
+        try
+        {
+            InitializeGraphics();
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Initial graphics initialization failed ({ex.Message}); watchdog will retry automatically.");
+            DisposeGraphics();
+        }
         UpdateSlideshowTimer();
 
         if (initialPerMonitorCmd.HasValue)
@@ -921,9 +1114,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             {
                 firstRunTimer.Stop();
                 firstRunTimer.Dispose();
-                ChooseNewImage();
-                if (_surfaces.Count == 0)
-                    _trayIcon.ShowBalloonTip(4000, "HDR Wallpaper", Strings.FirstRunBalloon, ToolTipIcon.Info);
+                ShowMonitorsWindow();
+                _trayIcon.ShowBalloonTip(4000, "HDR Wallpaper", Strings.FirstRunBalloon, ToolTipIcon.Info);
             };
             firstRunTimer.Start();
         }
@@ -1034,6 +1226,15 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         int prevEnabledCount = _config.EnabledMonitorPaths.Count;
 
         bool changed = Program.ApplyCliOverrides(_config, args, out bool requestNext, out bool requestBlackout, out var perMonCmd);
+        if (changed)
+            Program.SaveConfig(_config);
+
+        if (perMonCmd.HasValue)
+        {
+            if (ApplyPerMonitorCliCommand(perMonCmd.Value.monitorName, perMonCmd.Value.imagePath))
+                changed = true;
+        }
+
         if (requestBlackout)
         {
             ToggleOledBlackout();
@@ -1045,16 +1246,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
-        if (perMonCmd.HasValue)
-        {
-            if (ApplyPerMonitorCliCommand(perMonCmd.Value.monitorName, perMonCmd.Value.imagePath))
-                RefreshSurfacesOrRebuild(syncBackdrop: true);
-            return;
-        }
-
         if (!changed) return;
-
-        Program.SaveConfig(_config);
 
         bool monitorChanged = prevAllHdr != _config.AllHdr
             || prevEnabledCount != _config.EnabledMonitorPaths.Count
@@ -1083,14 +1275,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void CheckWorkerWAndSdrHealth()
     {
-        // Never poke DisplayConfig / EnumWindows while a fullscreen or borderless game is active
-        if (_config.PauseInFullscreen && IsFullscreenAppActive())
+        // Only suppress watchdog during OS-reported fullscreen/D3D states (never block on maximized desktop windows)
+        if (_config.PauseInFullscreen && IsShellFullscreenNotificationState())
             return;
 
         if (_surfaces.Count == 0)
         {
             // Self-heal when an HDR TV/monitor wakes up or reconnects after an earlier empty rebuild
-            if (!HasAnyValidConfiguredImage()) return;
+            if (!_hdrTestPatternActive && !HasAnyValidConfiguredImage()) return;
             var liveMonitors = QueryMonitors();
             var liveTargets = ResolveTargetMonitors(liveMonitors);
             if (liveTargets.Count > 0)
@@ -1180,11 +1372,24 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         return false;
     }
 
+    private static bool IsShellFullscreenNotificationState()
+    {
+        try
+        {
+            return Native.SHQueryUserNotificationState(out int state) == 0
+                && (state == 2 || state == 3 || state == 4);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool IsFullscreenAppActive()
     {
         try
         {
-            if (Native.SHQueryUserNotificationState(out int state) == 0 && (state == 2 || state == 3 || state == 4))
+            if (IsShellFullscreenNotificationState())
                 return true;
 
             // Detect borderless-windowed DX12/Vulkan games that do not trigger SHQueryUserNotificationState
@@ -1204,7 +1409,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                     return false;
             }
 
-            if (Native.GetWindowRect(fg, out var rc))
+            // Exclude normal/maximized desktop windows (browsers, IDEs, Explorer) that carry WS_CAPTION or WS_THICKFRAME,
+            // which otherwise cover Screen.Bounds when taskbar auto-hide is enabled or on secondary monitors without taskbar.
+            long style = Native.GetWindowLongPtr(fg, Native.GWL_STYLE).ToInt64();
+            bool hasCaption = (style & Native.WS_CAPTION) == Native.WS_CAPTION;
+            bool hasThickFrame = (style & Native.WS_THICKFRAME) != 0;
+            if (hasCaption || hasThickFrame)
+                return false;
+
+            Native.RECT rc;
+            bool gotRect = Native.DwmGetWindowAttribute(fg, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out rc, Marshal.SizeOf<Native.RECT>()) == 0
+                        || Native.GetWindowRect(fg, out rc);
+            if (gotRect)
             {
                 int w = rc.Right - rc.Left;
                 int h = rc.Bottom - rc.Top;
@@ -1223,7 +1439,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void OnSlideshowTimerTick()
     {
-        if (_oledBlackout) return;
+        if (IsBlackoutActive || _hdrTestPatternActive) return;
         if (_config.PauseInFullscreen && IsFullscreenAppActive())
         {
             Program.Log("Slideshow tick skipped (fullscreen game/app active)");
@@ -1240,32 +1456,245 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             AdvanceSlideshow();
     }
 
+    private void ApplyHotkeysWithWarning(bool enabled, bool notifyOnFailure)
+    {
+        var (okB, okN) = _eventWatcher.UpdateHotkeys(enabled);
+        if (!enabled || !notifyOnFailure || (okB && okN))
+            return;
+
+        var failed = new List<string>();
+        if (!okB) failed.Add("Ctrl+Shift+Alt+B");
+        if (!okN) failed.Add("Ctrl+Shift+Alt+N");
+        _trayIcon.ShowBalloonTip(4500, "Windows HDR Wallpaper",
+            Strings.HotkeyRegisterFailed(string.Join(", ", failed)), ToolTipIcon.Warning);
+    }
+
+    private void ApplySliderExposure(float targetEffectiveExp)
+    {
+        float exp = Math.Clamp(targetEffectiveExp, 0.10f, 1.50f);
+        if (!_config.NightModeEnabled || _currentNightBlend <= 0.001f)
+        {
+            _config.Exposure = exp;
+            return;
+        }
+        if (_currentNightBlend >= 0.999f)
+        {
+            _config.NightExposure = exp;
+            return;
+        }
+
+        // Solve linear blend effective = day * (1 - b) + night * b without sudden jumps on the transition ramp
+        float b = _currentNightBlend;
+        float invB = 1.0f - b;
+        if (b >= 0.5f)
+        {
+            float rawNight = (exp - _config.Exposure * invB) / b;
+            float clampedNight = Math.Clamp(rawNight, 0.10f, 1.50f);
+            _config.NightExposure = clampedNight;
+            if (MathF.Abs(clampedNight - rawNight) > 0.001f)
+                _config.Exposure = Math.Clamp((exp - clampedNight * b) / invB, 0.10f, 1.50f);
+        }
+        else
+        {
+            float rawDay = (exp - _config.NightExposure * b) / invB;
+            float clampedDay = Math.Clamp(rawDay, 0.10f, 1.50f);
+            _config.Exposure = clampedDay;
+            if (MathF.Abs(clampedDay - rawDay) > 0.001f)
+                _config.NightExposure = Math.Clamp((exp - clampedDay * invB) / b, 0.10f, 1.50f);
+        }
+    }
+
     private float GetEffectiveExposure()
     {
-        if (_oledBlackout) return 0f;
-        if (!_config.NightModeEnabled || _currentNightBlend <= 0.001f)
-            return _config.Exposure;
-        return _config.Exposure + (_config.NightExposure - _config.Exposure) * _currentNightBlend;
+        if (IsBlackoutActive) return 0f;
+        return EngineMath.ComputeEffectiveExposure(_config, null, _currentNightBlend, _nightPreviewOverride?.exposure);
+    }
+
+    private float GetEffectiveExposureForMonitor(MonitorTarget mon)
+    {
+        if (IsBlackoutActive) return 0f;
+        _config.PerMonitor.TryGetValue(mon.TargetPath, out var mc);
+        return EngineMath.ComputeEffectiveExposure(_config, mc, _currentNightBlend, _nightPreviewOverride?.exposure);
     }
 
     private float GetEffectivePeakNitsCap()
     {
-        if (!_config.NightModeEnabled || _currentNightBlend <= 0.001f || _config.NightPeakNitsCap <= 0f)
-            return _config.PeakNitsCap;
-        if (_currentNightBlend >= 0.999f)
-            return _config.NightPeakNitsCap;
-        float dayCap = _config.PeakNitsCap > 0f ? _config.PeakNitsCap : 1500f;
-        return dayCap + (_config.NightPeakNitsCap - dayCap) * _currentNightBlend;
+        return EngineMath.ComputeEffectivePeakNitsCap(_config, null, _currentNightBlend, _nightPreviewOverride?.peakCap);
+    }
+
+    private float GetEffectivePeakNitsCapForMonitor(MonitorTarget mon)
+    {
+        _config.PerMonitor.TryGetValue(mon.TargetPath, out var mc);
+        return EngineMath.ComputeEffectivePeakNitsCap(_config, mc, _currentNightBlend, _nightPreviewOverride?.peakCap);
+    }
+
+    private bool IsFullScreenBlackoutMode => !string.Equals(_config.BlackoutScope, "Wallpaper", StringComparison.OrdinalIgnoreCase);
+
+    private void ClearBlackoutFlags()
+    {
+        _manualBlackout = false;
+        _idleBlackout = false;
+        _idleBlackoutTimer.Interval = 5000;
+        BlackoutOverlay.DismissAll();
+    }
+
+    private void ApplyActiveBlackoutPresentation(bool isIdleMode)
+    {
+        RenderBlackoutToAllSurfaces();
+        if (IsFullScreenBlackoutMode)
+        {
+            var mons = _surfaces.Select(s => s.Monitor).ToList();
+            if (mons.Count == 0)
+                mons = ResolveTargetMonitors(QueryMonitors());
+            BlackoutOverlay.ShowForMonitors(mons, isIdleMode, ExitBlackoutFromOverlay);
+        }
+        else
+        {
+            BlackoutOverlay.DismissAll();
+            if (_config.SyncBlackoutBackdrop && _surfaces.Count > 0)
+                SdrBackdropSync.SyncSolidBlackBackdropAsync(_surfaces.Select(s => s.Monitor).ToList(), _eventWatcher.PostAction);
+        }
+    }
+
+    private void ExitBlackoutFromOverlay()
+    {
+        if (!IsBlackoutActive) return;
+        bool wasWallpaperBackdropSynced = !IsFullScreenBlackoutMode && _config.SyncBlackoutBackdrop;
+        ClearBlackoutFlags();
+        Program.Log("OLED Blackout exited on user interaction");
+        RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+        if (wasWallpaperBackdropSynced)
+            RestoreBackdropAfterBlackout();
+        UpdateActiveStatus();
+    }
+
+    private void UpdateIdleBlackoutTimer()
+    {
+        if (_config.IdleBlackoutMinutes > 0)
+        {
+            _idleBlackoutTimer.Interval = _idleBlackout ? 250 : 5000;
+            if (!_idleBlackoutTimer.Enabled)
+                _idleBlackoutTimer.Start();
+        }
+        else
+        {
+            _idleBlackoutTimer.Stop();
+            if (_idleBlackout)
+            {
+                _idleBlackout = false;
+                if (!_manualBlackout)
+                {
+                    BlackoutOverlay.DismissAll();
+                    RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+                    RestoreBackdropAfterBlackout();
+                }
+            }
+        }
+    }
+
+    private static uint GetUserIdleTimeMs()
+    {
+        var lii = new Native.LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<Native.LASTINPUTINFO>() };
+        if (!Native.GetLastInputInfo(ref lii))
+            return 0;
+        return unchecked((uint)Environment.TickCount - lii.dwTime);
+    }
+
+    private void OnIdleBlackoutTick()
+    {
+        if (_idleBlackout)
+        {
+            if (GetUserIdleTimeMs() < 1500u)
+            {
+                _idleBlackout = false;
+                _idleBlackoutTimer.Interval = 5000;
+                Program.Log("Idle OLED Blackout exited on user input");
+                if (!_manualBlackout)
+                {
+                    BlackoutOverlay.DismissAll();
+                    RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+                    if (!IsFullScreenBlackoutMode)
+                        RestoreBackdropAfterBlackout();
+                }
+                UpdateActiveStatus();
+            }
+            return;
+        }
+
+        if (_config.IdleBlackoutMinutes <= 0 || _manualBlackout || _hdrTestPatternActive || _surfaces.Count == 0)
+            return;
+
+        uint thresholdMs = (uint)_config.IdleBlackoutMinutes * 60_000u;
+        if (GetUserIdleTimeMs() >= thresholdMs)
+        {
+            if (_config.PauseInFullscreen && IsFullscreenAppActive())
+                return;
+
+            _idleBlackout = true;
+            _idleBlackoutTimer.Interval = 250;
+            Program.Log($"Idle OLED Blackout activated after {_config.IdleBlackoutMinutes} min of inactivity (scope={_config.BlackoutScope})");
+            ApplyActiveBlackoutPresentation(isIdleMode: true);
+            UpdateActiveStatus();
+        }
+    }
+
+    private void RestoreBackdropAfterBlackout()
+    {
+        if (!_config.SyncBlackoutBackdrop) return;
+        if (_config.SyncTaskbarBackdrop)
+            SyncSdrBackdropIfEnabled();
+        else
+            SdrBackdropSync.RestoreOriginalBackdrops();
     }
 
     private void ToggleOledBlackout()
     {
-        _oledBlackout = !_oledBlackout;
-        Program.Log(_oledBlackout ? "OLED Blackout enabled (pure 0.0 black)" : "OLED Blackout disabled");
-        if (_oledBlackout)
-            RenderBlackoutToAllSurfaces();
-        else
+        if (IsBlackoutActive)
+        {
+            bool restoreWallpaperBackdrop = !IsFullScreenBlackoutMode && _config.SyncBlackoutBackdrop;
+            ClearBlackoutFlags();
+            Program.Log("OLED Blackout disabled");
             RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+            if (restoreWallpaperBackdrop)
+                RestoreBackdropAfterBlackout();
+        }
+        else
+        {
+            _manualBlackout = true;
+            _idleBlackout = false;
+            Program.Log($"OLED Blackout enabled (pure 0.0 black, scope={_config.BlackoutScope})");
+            ApplyActiveBlackoutPresentation(isIdleMode: false);
+        }
+        UpdateActiveStatus();
+    }
+
+    private void ToggleHdrTestPattern()
+    {
+        _hdrTestPatternActive = !_hdrTestPatternActive;
+        Program.Log(_hdrTestPatternActive ? "10-bit HDR Test Pattern enabled" : "10-bit HDR Test Pattern disabled");
+        if (_hdrTestPatternActive)
+        {
+            ClearBlackoutFlags();
+            if (_surfaces.Count == 0)
+                RebuildSurfaces(syncBackdrop: false);
+            else
+                RerenderAllSurfacesInPlace(refreshMonitors: true, log: false);
+        }
+        else
+        {
+            if (HasAnyValidConfiguredImage())
+            {
+                RefreshSurfacesOrRebuild(syncBackdrop: false);
+            }
+            else
+            {
+                foreach (var s in _surfaces) s.Dispose();
+                _surfaces.Clear();
+                _dcompDevice?.Commit();
+                UpdateStatusText(Strings.NoFileSelected);
+            }
+        }
+        _monitorsForm?.ScheduleRebuildCards();
         UpdateActiveStatus();
     }
 
@@ -1298,14 +1727,15 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         if (_config.PauseInFullscreen && IsFullscreenAppActive())
             return;
 
-        bool crossedThreshold = (_currentNightBlend < 0.5f && nextBlend >= 0.5f) || (_currentNightBlend >= 0.5f && nextBlend < 0.5f);
+        bool reachedEndpoint = (_currentNightBlend < 0.99f && nextBlend >= 0.99f)
+                            || (_currentNightBlend > 0.01f && nextBlend <= 0.01f);
         _currentNightBlend = nextBlend;
-        if (!_oledBlackout && _surfaces.Count > 0)
+        if (!IsBlackoutActive && !_hdrTestPatternActive && _surfaces.Count > 0)
         {
             RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
-            if (crossedThreshold)
+            if (reachedEndpoint)
             {
-                Program.Log($"OLED Night Mode transitioned (blend={_currentNightBlend:F2}, effExposure={(int)MathF.Round(GetEffectiveExposure() * 100f)}%)");
+                Program.Log($"OLED Night Mode ramp completed (blend={_currentNightBlend:F2}, effExposure={(int)MathF.Round(GetEffectiveExposure() * 100f)}%)");
                 SyncSdrBackdropIfEnabled();
             }
         }
@@ -1313,12 +1743,12 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void OnPixelShiftTimerTick()
     {
-        if (!_config.PixelShiftEnabled || _oledBlackout || _surfaces.Count == 0)
+        if (!_config.PixelShiftEnabled || IsBlackoutActive || _hdrTestPatternActive || _surfaces.Count == 0)
             return;
         if (_config.PauseInFullscreen && IsFullscreenAppActive())
             return;
 
-        _pixelShiftStep = (_pixelShiftStep + 1) % PixelShiftOrbit.Length;
+        _pixelShiftStep = (_pixelShiftStep + 1) % EngineMath.PixelShiftOrbit.Length;
         RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
     }
 
@@ -1442,8 +1872,11 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _cacheEvictTimer.Stop();
         if (_imageCache.Count == 0) return;
 
-        // Keep textures resident while the user is actively interacting with the menu or setup window
-        if (_contextMenu.Visible || (_monitorsForm != null && !_monitorsForm.IsDisposed && _monitorsForm.Visible))
+        // Keep textures resident while the user is actively interacting with the menu/setup window
+        // or while an OLED Night Mode transition ramp is actively updating every 60s
+        if (_contextMenu.Visible
+            || (_monitorsForm != null && !_monitorsForm.IsDisposed && _monitorsForm.Visible)
+            || (_config.NightModeEnabled && _currentNightBlend > 0.001f && _currentNightBlend < 0.999f))
         {
             _cacheEvictTimer.Start();
             return;
@@ -1597,7 +2030,10 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         // Clean up empty override objects
         if (string.IsNullOrWhiteSpace(mc.ImagePath)
             && string.IsNullOrWhiteSpace(mc.ScaleMode)
-            && string.IsNullOrWhiteSpace(mc.GammaCompensation))
+            && string.IsNullOrWhiteSpace(mc.GammaCompensation)
+            && !mc.Exposure.HasValue
+            && !mc.PeakNitsCap.HasValue
+            && string.IsNullOrWhiteSpace(mc.SlideshowFolder))
         {
             _config.PerMonitor.Remove(mon.TargetPath);
         }
@@ -1685,14 +2121,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
-        if (_oledBlackout)
+        if (IsBlackoutActive)
         {
             RenderBlackoutToAllSurfaces();
             UpdateActiveStatus();
             return;
         }
 
-        if (!EnsureSurfaceImagesLoaded())
+        if (!_hdrTestPatternActive && !EnsureSurfaceImagesLoaded())
         {
             RebuildSurfaces(syncBackdrop: false);
             return;
@@ -1712,7 +2148,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         {
             foreach (var s in _surfaces)
             {
-                if (s.Image != null)
+                if (_hdrTestPatternActive || s.Image != null)
                     RenderSurface(s);
             }
 
@@ -1738,7 +2174,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         try
         {
-            if (_oledBlackout)
+            if (IsBlackoutActive || _hdrTestPatternActive)
                 return;
 
             if (!EnsureSurfaceImagesLoaded())
@@ -1753,8 +2189,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 jobs.Add(new BackdropSyncItem(
                     s.Monitor,
                     s.Image,
-                    GetEffectiveExposure(),
-                    GetEffectivePeakNitsCap(),
+                    GetEffectiveExposureForMonitor(s.Monitor),
+                    GetEffectivePeakNitsCapForMonitor(s.Monitor),
                     ResolveScaleModeForMonitor(s.Monitor)));
             }
 
@@ -1773,13 +2209,25 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void RebuildSurfaces(bool allowDeviceResetRetry = true, bool syncBackdrop = false)
     {
+        _currentNightBlend = NightModeCalculator.ComputeNightBlend(_config, DateTime.Now);
+
         foreach (var s in _surfaces) s.Dispose();
         _surfaces.Clear();
 
         if (_d3dDevice == null || _d3dDevice.DeviceRemovedReason.Failure)
         {
-            Program.Log("D3D11 device lost detected, recreating device...");
-            InitializeGraphics();
+            Program.Log("D3D11 device lost or uninitialized, (re)creating device...");
+            try
+            {
+                InitializeGraphics();
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"Graphics initialization failed ({ex.Message}); will retry on next watchdog cycle.");
+                DisposeGraphics();
+                UpdateStatusText(Strings.WaitingHdrMonitor);
+                return;
+            }
         }
 
         if (_d3dDevice == null || _d3dContext == null || _dxgiFactory == null || _dcompDevice == null)
@@ -1788,7 +2236,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
-        if (!HasAnyValidConfiguredImage())
+        if (!_hdrTestPatternActive && !HasAnyValidConfiguredImage())
         {
             PruneUnusedCachedImages();
             UpdateStatusText(Strings.NoFileSelected);
@@ -1825,13 +2273,13 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         {
             string imgPath = ResolveImagePathForMonitor(mon);
             var img = GetOrLoadImage(imgPath, interactive: false);
-            if (img == null) continue;
+            if (img == null && !_hdrTestPatternActive) continue;
 
             try
             {
                 var surf = CreateSurface(_currentHost, mon);
-                surf.ImagePath = imgPath;
-                surf.ImageShortTag = img.ShortTag;
+                surf.ImagePath = img != null ? imgPath : "";
+                surf.ImageShortTag = img?.ShortTag ?? "";
                 surf.Image = img;
                 RenderSurface(surf);
                 _surfaces.Add(surf);
@@ -1850,7 +2298,17 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         if (deviceLost && allowDeviceResetRetry)
         {
             Program.Log("Retrying after GPU device reset...");
-            InitializeGraphics();
+            try
+            {
+                InitializeGraphics();
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"Graphics reset retry failed ({ex.Message}); will retry on next watchdog cycle.");
+                DisposeGraphics();
+                UpdateStatusText(Strings.WaitingHdrMonitor);
+                return;
+            }
             RebuildSurfaces(allowDeviceResetRetry: false, syncBackdrop: syncBackdrop);
             return;
         }
@@ -1893,9 +2351,16 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
-        if (_oledBlackout)
+        if (IsBlackoutActive)
         {
-            UpdateStatusText($"{Strings.BlackoutTag} ({_surfaces.Count})");
+            string tag = _idleBlackout && !_manualBlackout ? Strings.IdleBlackoutTag : Strings.BlackoutTag;
+            UpdateStatusText($"{tag} ({_surfaces.Count})");
+            return;
+        }
+
+        if (_hdrTestPatternActive)
+        {
+            UpdateStatusText($"{Strings.HdrTestTag} ({_surfaces.Count})");
             return;
         }
 
@@ -1940,7 +2405,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             exStyle,
             _wndClassName,
             $"HdrJxrWallpaper - {mon.FriendlyName}",
-            Native.WS_POPUP | Native.WS_VISIBLE,
+            Native.WS_POPUP,
             mon.Bounds.X, mon.Bounds.Y, mon.Bounds.Width, mon.Bounds.Height,
             IntPtr.Zero, IntPtr.Zero, Native.GetModuleHandle(null), IntPtr.Zero);
 
@@ -2051,14 +2516,14 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             }
 
             IntPtr style = Native.GetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE);
-            long newStyle = (style.ToInt64() & ~Native.WS_POPUP) | Native.WS_CHILD | Native.WS_VISIBLE;
+            long newStyle = (style.ToInt64() & ~Native.WS_POPUP) | Native.WS_CHILD;
             Native.SetWindowLongPtr(surf.Hwnd, Native.GWL_STYLE, new IntPtr(newStyle));
             Native.SetParent(surf.Hwnd, host.HostHwnd);
 
             var pt = new Native.POINT { X = mon.Bounds.X, Y = mon.Bounds.Y };
             Native.ScreenToClient(host.HostHwnd, ref pt);
             Native.SetWindowPos(surf.Hwnd, host.InsertAfterHwnd, pt.X, pt.Y, mon.Bounds.Width, mon.Bounds.Height,
-                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_FRAMECHANGED);
+                Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
 
             _dcompDevice!.CreateTargetForHwnd(surf.Hwnd, true, out var target).CheckError();
             _dcompDevice.CreateVisual(out var visual).CheckError();
@@ -2069,6 +2534,10 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
             using var backBuffer = surf.SwapChain.GetBuffer<ID3D11Texture2D>(0);
             surf.Rtv = _d3dDevice!.CreateRenderTargetView(backBuffer);
+
+            // Show only after parenting and DirectComposition binding complete to prevent any top-level flash
+            Native.SetWindowPos(surf.Hwnd, host.InsertAfterHwnd, pt.X, pt.Y, mon.Bounds.Width, mon.Bounds.Height,
+                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
 
             string gMode = ResolveGammaModeForMonitor(mon);
             Program.Log($"Surface ready: {mon.FriendlyName} {mon.Bounds.Width}x{mon.Bounds.Height} SDRWhite={mon.SdrWhiteScRgb * 80f:F0}nits Peak={mon.MaxLuminanceNits:F0}nits GammaComp={gMode} | ColorSpace={colorSpaceLabel}");
@@ -2083,7 +2552,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private void RenderSurface(HdrSurface surf)
     {
-        if (_oledBlackout)
+        if (IsBlackoutActive)
         {
             var c0 = _d3dContext!;
             c0.OMSetRenderTargets(surf.Rtv);
@@ -2092,30 +2561,72 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
+        float dstW = surf.Monitor.Bounds.Width;
+        float dstH = surf.Monitor.Bounds.Height;
+        float gammaComp = GammaModeToValue(ResolveGammaModeForMonitor(surf.Monitor));
+
+        if (_hdrTestPatternActive)
+        {
+            var tp = new ShaderParams
+            {
+                UvScaleX = 1.0f,
+                UvScaleY = 1.0f,
+                UvOffsetX = 0.0f,
+                UvOffsetY = 0.0f,
+                Exposure = 1.0f,
+                TransferMode = 0.0f,
+                PrimariesMode = 0.0f,
+                SdrWhiteScRgb = surf.Monitor.SdrWhiteScRgb,
+                GammaComp = gammaComp,
+                GmWeight = 0.0f,
+                GmBaseIsHdr = 0.0f,
+                UltraHdrBaseScRgb = 203.0f / 80.0f,
+                PeakNitsCap = GetEffectivePeakNitsCapForMonitor(surf.Monitor),
+                OutputMode = (float)(int)surf.OutputMode,
+                DisplayMaxNits = surf.Monitor.MaxLuminanceNits,
+                SrcMaxNits = 1000.0f,
+                GmMin = Vector4.Zero,
+                GmMax = Vector4.One,
+                GmGamma = Vector4.One,
+                GmOffsetSdr = new Vector4(1f / 64f),
+                GmOffsetHdr = new Vector4(1f / 64f),
+                ExtraParams = new Vector4(0f, 1f, 0f, 0f)
+            };
+
+            var tCtx = _d3dContext!;
+            var tMapped = tCtx.Map(_cb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+            Marshal.StructureToPtr(tp, tMapped.DataPointer, false);
+            tCtx.Unmap(_cb!, 0);
+
+            tCtx.OMSetRenderTargets(surf.Rtv);
+            tCtx.RSSetViewport(new Viewport(0, 0, dstW, dstH, 0.0f, 1.0f));
+            tCtx.ClearRenderTargetView(surf.Rtv, new Color4(0, 0, 0, 1));
+            tCtx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            tCtx.IASetInputLayout(null);
+            tCtx.VSSetShader(_vs!);
+            tCtx.VSSetConstantBuffer(0, _cb!);
+            tCtx.PSSetShader(_ps!);
+            tCtx.PSSetConstantBuffer(0, _cb!);
+            tCtx.PSSetShaderResource(0, (ID3D11ShaderResourceView)null!);
+            tCtx.PSSetShaderResource(1, (ID3D11ShaderResourceView)null!);
+            tCtx.Draw(3, 0);
+
+            surf.SwapChain.Present(0, PresentFlags.None).CheckError();
+            return;
+        }
+
         var img = surf.Image;
         if (img == null) return;
 
-        float dstW = surf.Monitor.Bounds.Width;
-        float dstH = surf.Monitor.Bounds.Height;
         string scaleMode = ResolveScaleModeForMonitor(surf.Monitor);
-        float gammaComp = GammaModeToValue(ResolveGammaModeForMonitor(surf.Monitor));
 
         SdrBackdropSync.ComputeUvTransform(img.Width, img.Height, dstW, dstH, scaleMode,
             out float scaleX, out float scaleY, out float offsetX, out float offsetY);
 
         if (_config.PixelShiftEnabled)
         {
-            // Exact zero-clipping overscan shrink + ±6 px micro-orbit shift for OLED burn-in wear leveling
-            float sx = 1.0f / (1.0f + (2.0f * MaxPixelShiftPx) / Math.Max(100f, dstW));
-            float sy = 1.0f / (1.0f + (2.0f * MaxPixelShiftPx) / Math.Max(100f, dstH));
-            var (dx, dy) = PixelShiftOrbit[_pixelShiftStep % PixelShiftOrbit.Length];
-
-            float newScaleX = scaleX * sx;
-            float newScaleY = scaleY * sy;
-            offsetX = offsetX + scaleX * (1.0f - sx) * 0.5f - (dx / Math.Max(100f, dstW)) * newScaleX;
-            offsetY = offsetY + scaleY * (1.0f - sy) * 0.5f - (dy / Math.Max(100f, dstH)) * newScaleY;
-            scaleX = newScaleX;
-            scaleY = newScaleY;
+            EngineMath.ApplyPixelShift(scaleX, scaleY, offsetX, offsetY, dstW, dstH, scaleMode, _pixelShiftStep,
+                out scaleX, out scaleY, out offsetX, out offsetY);
         }
 
         Vector4 gmMin = Vector4.Zero, gmMax = Vector4.One, gmGamma = Vector4.One;
@@ -2146,7 +2657,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             UvScaleY = scaleY,
             UvOffsetX = offsetX,
             UvOffsetY = offsetY,
-            Exposure = GetEffectiveExposure(),
+            Exposure = GetEffectiveExposureForMonitor(surf.Monitor),
             TransferMode = (float)(int)img.Transfer,
             PrimariesMode = (float)(int)img.Primaries,
             SdrWhiteScRgb = surf.Monitor.SdrWhiteScRgb,
@@ -2154,14 +2665,16 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             GmWeight = gmWeight,
             GmBaseIsHdr = gmBaseIsHdr,
             UltraHdrBaseScRgb = ultraHdrBaseScRgb,
-            PeakNitsCap = GetEffectivePeakNitsCap(),
+            PeakNitsCap = GetEffectivePeakNitsCapForMonitor(surf.Monitor),
             OutputMode = (float)(int)surf.OutputMode,
             DisplayMaxNits = surf.Monitor.MaxLuminanceNits,
+            SrcMaxNits = img.EstimatedPeakNits > 250f ? img.EstimatedPeakNits : 1200f,
             GmMin = gmMin,
             GmMax = gmMax,
             GmGamma = gmGamma,
             GmOffsetSdr = gmOffSdr,
-            GmOffsetHdr = gmOffHdr
+            GmOffsetHdr = gmOffHdr,
+            ExtraParams = new Vector4(img.IsLimitedRange ? 1f : 0f, 0f, img.IsPreLinearized ? 1f : 0f, 0f)
         };
 
         var ctx = _d3dContext!;
@@ -2196,13 +2709,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 ? Path.GetDirectoryName(_config.ImagePath)
                 : Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
         };
-        if (dlg.ShowDialog() == DialogResult.OK && File.Exists(dlg.FileName))
+        DialogResult res = (_monitorsForm != null && !_monitorsForm.IsDisposed && _monitorsForm.Visible)
+            ? dlg.ShowDialog(_monitorsForm)
+            : dlg.ShowDialog();
+        if (res == DialogResult.OK && File.Exists(dlg.FileName))
         {
             if (GetOrLoadImage(dlg.FileName, interactive: true) != null)
             {
+                _hdrTestPatternActive = false;
                 _config.ImagePath = dlg.FileName;
                 Program.SaveConfig(_config);
                 RefreshSurfacesOrRebuild(syncBackdrop: true);
+                _monitorsForm?.ScheduleRebuildCards();
             }
         }
     }
@@ -2218,14 +2736,19 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 ? Path.GetDirectoryName(currentPath)
                 : Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
         };
-        if (dlg.ShowDialog() == DialogResult.OK && File.Exists(dlg.FileName))
+        DialogResult res = (_monitorsForm != null && !_monitorsForm.IsDisposed && _monitorsForm.Visible)
+            ? dlg.ShowDialog(_monitorsForm)
+            : dlg.ShowDialog();
+        if (res == DialogResult.OK && File.Exists(dlg.FileName))
         {
             if (GetOrLoadImage(dlg.FileName, interactive: true) != null)
             {
+                _hdrTestPatternActive = false;
                 EnsureMonitorEnabled(mon, allMonitors);
                 SetMonitorOverride(mon, cfg => cfg.ImagePath = dlg.FileName);
                 Program.SaveConfig(_config);
                 RefreshSurfacesOrRebuild(syncBackdrop: true);
+                _monitorsForm?.ScheduleRebuildCards();
             }
         }
     }
@@ -2360,15 +2883,20 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     {
         _chooseFileItem.Text = Strings.ChooseFile;
         _slideshowMenu.Text = Strings.SlideshowMenu;
+        _blackoutRootItem.Text = Strings.OledBlackout;
+        _blackoutRootItem.Checked = IsBlackoutActive;
         float effCap = GetEffectivePeakNitsCap();
         string capSuffix = effCap > 0 ? $", <= {effCap:F0} {Strings.NitsUnit}" : "";
-        string modeSuffix = _oledBlackout
+        string modeSuffix = IsBlackoutActive
             ? $" [{Strings.BlackoutTag}]"
             : (_config.NightModeEnabled && _currentNightBlend >= 0.5f ? $" [{Strings.NightTag}]" : "");
         _brightnessMenu.Text = $"{Strings.BrightnessMenu} ({(int)MathF.Round(GetEffectiveExposure() * 100f)}%{capSuffix}){modeSuffix}";
         _scaleModeMenu.Text = Strings.ScaleModeMenu;
         _monitorMenu.Text = Strings.MonitorMenu;
-        _gammaMenu.Text = Strings.GammaMenu;
+        _gammaHeaderItem.Text = Strings.GammaHeader;
+        _gammaOffItem.Text = Strings.GammaOff;
+        _gamma22Item.Text = Strings.Gamma22;
+        _gamma24Item.Text = Strings.Gamma24;
         _settingsMenu.Text = Strings.SettingsMenu;
         _diagnosticsMenu.Text = Strings.DiagnosticsMenu;
         _langHeaderItem.Text = Strings.LanguageHeader;
@@ -2399,16 +2927,26 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private void RefreshMenuState()
     {
         ApplyLocalizedMenuLabels();
-        _brightnessSlider.UpdateScaledSize();
+        float cursorScale = DarkHdrMenuRenderer.GetTargetDpiScale(_contextMenu);
+        _brightnessTopSpacer.UpdateScale(cursorScale);
+        _brightnessSlider.UpdateScaledSize(cursorScale);
         _sliderHost.Size = _brightnessSlider.Size;
-        _brightnessSlider.ExposureValue = _oledBlackout ? _config.Exposure : GetEffectiveExposure();
+        _brightnessSlider.ExposureValue = IsBlackoutActive ? _config.Exposure : GetEffectiveExposure();
         _brightnessSlider.Invalidate();
+        _idleBlackoutSelector.UpdateScaledSize(cursorScale);
+        _idleBlackoutHost.Size = _idleBlackoutSelector.Size;
+        _idleBlackoutSelector.SelectedMinutes = _config.IdleBlackoutMinutes;
+        _idleBlackoutSelector.Invalidate();
+        _blackoutRootItem.Checked = IsBlackoutActive;
 
         _syncBackdropItem.Checked = _config.SyncTaskbarBackdrop;
         _restoreOnExitItem.Checked = _config.RestoreWallpaperOnExit;
         _contextMenuItem.Checked = Program.IsContextMenuEnabled();
         _hotkeysItem.Checked = _config.GlobalHotkeysEnabled;
         _autostartItem.Checked = Program.IsAutostartEnabled();
+        _gammaOffItem.Checked = _config.GammaCompensation.Equals("Off", StringComparison.OrdinalIgnoreCase);
+        _gamma22Item.Checked = _config.GammaCompensation.Equals("Gamma22", StringComparison.OrdinalIgnoreCase);
+        _gamma24Item.Checked = _config.GammaCompensation.Equals("Gamma24", StringComparison.OrdinalIgnoreCase);
         string curLang = string.IsNullOrWhiteSpace(_config.Language) ? "Auto" : _config.Language;
         _langAutoItem.Checked = curLang.Equals("Auto", StringComparison.OrdinalIgnoreCase);
         _langRuItem.Checked = curLang.Equals("ru", StringComparison.OrdinalIgnoreCase);
@@ -2418,12 +2956,13 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         for (int i = _brightnessMenu.DropDownItems.Count - 1; i >= 0; i--)
         {
             var it = _brightnessMenu.DropDownItems[i];
-            if (!ReferenceEquals(it, _sliderHost) && !ReferenceEquals(it, _brightnessTopSpacer))
+            if (!ReferenceEquals(it, _sliderHost) && !ReferenceEquals(it, _brightnessTopSpacer) && !ReferenceEquals(it, _idleBlackoutHost))
             {
                 _brightnessMenu.DropDownItems.RemoveAt(i);
                 it.Dispose();
             }
         }
+        _brightnessMenu.DropDownItems.Remove(_idleBlackoutHost);
         if (!_brightnessMenu.DropDownItems.Contains(_brightnessTopSpacer))
             _brightnessMenu.DropDownItems.Insert(0, _brightnessTopSpacer);
         if (!_brightnessMenu.DropDownItems.Contains(_sliderHost))
@@ -2432,11 +2971,18 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         var resetItem = new ToolStripMenuItem(Strings.ResetBrightness);
         resetItem.Click += (_, _) =>
         {
+            bool wasBlackout = IsBlackoutActive;
+            ClearBlackoutFlags();
             _config.Exposure = 1.0f;
+            if (_config.NightModeEnabled && _currentNightBlend > 0.001f)
+                _config.NightExposure = 1.0f;
             _brightnessSlider.ExposureValue = 1.0f;
             Program.SaveConfig(_config);
             RerenderAllSurfacesInPlace(refreshMonitors: false, log: true);
-            SyncSdrBackdropIfEnabled();
+            if (wasBlackout && !_config.SyncTaskbarBackdrop && _config.SyncBlackoutBackdrop)
+                SdrBackdropSync.RestoreOriginalBackdrops();
+            else
+                SyncSdrBackdropIfEnabled();
         };
         _brightnessMenu.DropDownItems.Add(resetItem);
         _brightnessMenu.DropDownItems.Add(new ToolStripSeparator());
@@ -2452,10 +2998,6 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         nightItem.Click += (_, _) => ShowNightModeWindow();
         _brightnessMenu.DropDownItems.Add(nightItem);
 
-        var blackoutItem = new ToolStripMenuItem(Strings.OledBlackout) { Checked = _oledBlackout };
-        blackoutItem.Click += (_, _) => ToggleOledBlackout();
-        _brightnessMenu.DropDownItems.Add(blackoutItem);
-
         var shiftItem = new ToolStripMenuItem(Strings.OledPixelShift) { Checked = _config.PixelShiftEnabled };
         shiftItem.Click += (_, _) =>
         {
@@ -2467,6 +3009,36 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             RerenderAllSurfacesInPlace(refreshMonitors: false, log: true);
         };
         _brightnessMenu.DropDownItems.Add(shiftItem);
+
+        _brightnessMenu.DropDownItems.Add(new ToolStripSeparator());
+        _brightnessMenu.DropDownItems.Add(new ToolStripMenuItem(Strings.BlackoutModeHeader) { Enabled = false });
+
+        var scopeFullItem = new ToolStripMenuItem(Strings.BlackoutModeFullScreen) { Checked = IsFullScreenBlackoutMode };
+        scopeFullItem.Click += (_, _) => SetBlackoutScope("FullScreen");
+        _brightnessMenu.DropDownItems.Add(scopeFullItem);
+
+        var scopeWallpaperItem = new ToolStripMenuItem(Strings.BlackoutModeWallpaper) { Checked = !IsFullScreenBlackoutMode };
+        scopeWallpaperItem.Click += (_, _) => SetBlackoutScope("Wallpaper");
+        _brightnessMenu.DropDownItems.Add(scopeWallpaperItem);
+
+        _brightnessMenu.DropDownItems.Add(_idleBlackoutHost);
+
+        var syncBlackoutItem = new ToolStripMenuItem(Strings.BlackoutSyncBackdrop) { Checked = _config.SyncBlackoutBackdrop };
+        syncBlackoutItem.Click += (_, _) =>
+        {
+            _config.SyncBlackoutBackdrop = !_config.SyncBlackoutBackdrop;
+            Program.SaveConfig(_config);
+            if (IsBlackoutActive && !IsFullScreenBlackoutMode && _surfaces.Count > 0)
+            {
+                if (_config.SyncBlackoutBackdrop)
+                    SdrBackdropSync.SyncSolidBlackBackdropAsync(_surfaces.Select(s => s.Monitor).ToList(), _eventWatcher.PostAction);
+                else if (_config.SyncTaskbarBackdrop)
+                    SyncSdrBackdropIfEnabled();
+                else
+                    SdrBackdropSync.RestoreOriginalBackdrops();
+            }
+        };
+        _brightnessMenu.DropDownItems.Add(syncBlackoutItem);
 
         // Global Scale Mode submenu
         ClearAndDispose(_scaleModeMenu.DropDownItems);
@@ -2519,6 +3091,15 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         var manageItem = new ToolStripMenuItem(Strings.ManageMonitors);
         manageItem.Click += (_, _) => ShowMonitorsWindow();
         _monitorMenu.DropDownItems.Add(manageItem);
+
+        var identifyItem = new ToolStripMenuItem(Strings.IdentifyMonitors);
+        identifyItem.Click += (_, _) => MonitorIdentifyOverlay.ShowForMonitors(QueryMonitors());
+        _monitorMenu.DropDownItems.Add(identifyItem);
+
+        var hdrTestItem = new ToolStripMenuItem(Strings.HdrTestMenu) { Checked = _hdrTestPatternActive };
+        hdrTestItem.Click += (_, _) => ToggleHdrTestPattern();
+        _monitorMenu.DropDownItems.Add(hdrTestItem);
+
         _monitorMenu.DropDownItems.Add(new ToolStripSeparator());
 
         var allItem = new ToolStripMenuItem(Strings.AllHdrMonitors) { Checked = _config.AllHdr };
@@ -2572,11 +3153,6 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             };
             _monitorMenu.DropDownItems.Add(monItem);
         }
-
-        ClearAndDispose(_gammaMenu.DropDownItems);
-        AddGammaOption(Strings.GammaOff, "Off");
-        AddGammaOption(Strings.Gamma22, "Gamma22");
-        AddGammaOption(Strings.Gamma24, "Gamma24");
     }
 
     private (bool isHdr, float sdrWhiteScRgb, float gammaComp) QueryMonitorHdrForHwnd(IntPtr hwnd)
@@ -2642,6 +3218,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             {
                 if (GetOrLoadImage(filePath, interactive: true) != null)
                 {
+                    _hdrTestPatternActive = false;
                     EnsureMonitorEnabled(mon, all);
                     SetMonitorOverride(mon, c => c.ImagePath = filePath);
                     Program.SaveConfig(_config);
@@ -2667,12 +3244,41 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 RerenderAllSurfacesInPlace(refreshMonitors: false, log: true);
                 SyncSdrBackdropIfEnabled();
             },
+            onSetExposureOverride: (mon, exp) =>
+            {
+                SetMonitorOverride(mon, c => c.Exposure = exp);
+                Program.SaveConfig(_config);
+                RerenderAllSurfacesInPlace(refreshMonitors: false, log: true);
+                SyncSdrBackdropIfEnabled();
+            },
+            onSetPeakCapOverride: (mon, cap) =>
+            {
+                SetMonitorOverride(mon, c => c.PeakNitsCap = cap);
+                Program.SaveConfig(_config);
+                RerenderAllSurfacesInPlace(refreshMonitors: false, log: true);
+                SyncSdrBackdropIfEnabled();
+            },
+            onIdentifyMonitors: mons => MonitorIdentifyOverlay.ShowForMonitors(mons),
+            isHdrTestActive: () => _hdrTestPatternActive,
+            onToggleHdrTest: ToggleHdrTestPattern,
             getThumbnail: GetOrRenderThumbnail,
             isSupportedFile: path => SupportedExtensions.Contains(Path.GetExtension(path)));
 
-        _monitorsForm.FormClosed += (_, _) => _monitorsForm = null;
+        _monitorsForm.FormClosed += (_, _) =>
+        {
+            _monitorsForm = null;
+            DisposeThumbnailCache();
+        };
         _monitorsForm.Show();
         _monitorsForm.Activate();
+    }
+
+    private void DisposeThumbnailCache()
+    {
+        foreach (var bmp in _retiredThumbnails) bmp.Dispose();
+        _retiredThumbnails.Clear();
+        foreach (var bmp in _thumbnailCache.Values) bmp.Dispose();
+        _thumbnailCache.Clear();
     }
 
     private Bitmap? GetOrRenderThumbnail(string path, string scaleMode)
@@ -2693,7 +3299,16 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
             if (_thumbnailCache.Count >= 16)
             {
-                foreach (var old in _thumbnailCache.Values) old.Dispose();
+                bool formOpen = _monitorsForm != null && !_monitorsForm.IsDisposed;
+                if (formOpen)
+                {
+                    // Defer Dispose until MonitorsForm closes so live ThumbnailPreviewBox controls never hit Use-After-Dispose
+                    _retiredThumbnails.AddRange(_thumbnailCache.Values);
+                }
+                else
+                {
+                    foreach (var old in _thumbnailCache.Values) old.Dispose();
+                }
                 _thumbnailCache.Clear();
             }
 
@@ -2717,13 +3332,26 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             return;
         }
 
-        _nightModeForm = new NightModeForm(_iconHandle, _menuGlowHost, _config, onApplied: () =>
-        {
-            _currentNightBlend = NightModeCalculator.ComputeNightBlend(_config, DateTime.Now);
-            Program.Log($"Night Mode updated: Enabled={_config.NightModeEnabled}, Type={_config.NightModeType}, Blend={_currentNightBlend:F2}");
-            RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
-            SyncSdrBackdropIfEnabled();
-        });
+        _nightModeForm = new NightModeForm(
+            _iconHandle,
+            _menuGlowHost,
+            _config,
+            onApplied: () =>
+            {
+                _nightPreviewOverride = null;
+                _currentNightBlend = NightModeCalculator.ComputeNightBlend(_config, DateTime.Now);
+                Program.Log($"Night Mode updated: Enabled={_config.NightModeEnabled}, Type={_config.NightModeType}, Blend={_currentNightBlend:F2}");
+                RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+                SyncSdrBackdropIfEnabled();
+            },
+            onPreviewChanged: (prevExp, prevCap) =>
+            {
+                if (prevExp.HasValue)
+                    _nightPreviewOverride = (prevExp.Value, prevCap ?? 0f);
+                else
+                    _nightPreviewOverride = null;
+                RerenderAllSurfacesInPlace(refreshMonitors: false, log: false);
+            });
         _nightModeForm.FormClosed += (_, _) => _nightModeForm = null;
         _nightModeForm.Show();
         _nightModeForm.Activate();
@@ -2747,14 +3375,15 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                 : "https://github.com/Steeldoznik/windows-hdr-wallpaper/releases/latest";
 
             string currentStr = Program.GetAppVersionString();
-            Version.TryParse(currentStr.TrimStart('v', 'V'), out var currentVer);
-            Version.TryParse(tag.TrimStart('v', 'V'), out var latestVer);
+            bool hasCurrent = TryParseSemVer(currentStr, out var currentVer, out var currentPre);
+            bool hasLatest = TryParseSemVer(tag, out var latestVer, out var latestPre);
 
-            if (latestVer != null && currentVer != null && latestVer > currentVer)
+            if (hasLatest && hasCurrent && CompareSemVer(latestVer, latestPre, currentVer, currentPre) > 0)
             {
                 var res = MessageBox.Show(Strings.UpdateAvailable(tag, currentStr), "Windows HDR Wallpaper",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (res == DialogResult.Yes && url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+                if (res == DialogResult.Yes
+                    && url.StartsWith("https://github.com/Steeldoznik/windows-hdr-wallpaper/releases/", StringComparison.OrdinalIgnoreCase))
                 {
                     Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
                 }
@@ -2776,6 +3405,56 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         }
     }
 
+    internal static bool TryParseSemVer(string raw, out Version version, out string preRelease)
+    {
+        version = new Version(0, 0, 0);
+        preRelease = "";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string s = raw.Trim().TrimStart('v', 'V');
+        int plus = s.IndexOf('+');
+        if (plus >= 0) s = s.Substring(0, plus);
+
+        int dash = s.IndexOf('-');
+        string core = dash >= 0 ? s.Substring(0, dash) : s;
+        preRelease = dash >= 0 ? s.Substring(dash + 1) : "";
+
+        if (!Version.TryParse(core, out var v) || v == null) return false;
+        version = new Version(v.Major, v.Minor, Math.Max(0, v.Build));
+        return true;
+    }
+
+    internal static int CompareSemVer(Version aVer, string aPre, Version bVer, string bPre)
+    {
+        int cmp = aVer.Major.CompareTo(bVer.Major);
+        if (cmp != 0) return cmp;
+        cmp = aVer.Minor.CompareTo(bVer.Minor);
+        if (cmp != 0) return cmp;
+        cmp = Math.Max(0, aVer.Build).CompareTo(Math.Max(0, bVer.Build));
+        if (cmp != 0) return cmp;
+
+        bool aStable = string.IsNullOrEmpty(aPre);
+        bool bStable = string.IsNullOrEmpty(bPre);
+        if (aStable && bStable) return 0;
+        if (aStable) return 1;  // stable > pre-release
+        if (bStable) return -1;
+
+        var aParts = aPre.Split('.');
+        var bParts = bPre.Split('.');
+        int len = Math.Min(aParts.Length, bParts.Length);
+        for (int i = 0; i < len; i++)
+        {
+            bool aNum = int.TryParse(aParts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ai);
+            bool bNum = int.TryParse(bParts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int bi);
+            if (aNum && bNum) cmp = ai.CompareTo(bi);
+            else if (aNum) cmp = -1;
+            else if (bNum) cmp = 1;
+            else cmp = string.CompareOrdinal(aParts[i], bParts[i]);
+            if (cmp != 0) return cmp;
+        }
+        return aParts.Length.CompareTo(bParts.Length);
+    }
+
     private void CopyDiagnosticsToClipboard()
     {
         try
@@ -2785,7 +3464,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             sb.AppendLine($"- **OS:** {Environment.OSVersion} (64-bit: {Environment.Is64BitOperatingSystem})");
             sb.AppendLine($"- **Runtime:** .NET {Environment.Version}");
             sb.AppendLine($"- **Desktop Host:** {(_currentHost.IsRaised24H2 ? "Win11 24H2+ Raised Progman" : "Classic WorkerW")} (hwnd=0x{_currentHost.HostHwnd.ToInt64():X})");
-            sb.AppendLine($"- **Config:** AllHdr={_config.AllHdr}, Exposure={_config.Exposure:F2}, PeakCap={_config.PeakNitsCap:F0}, Scale={_config.ScaleMode}, Gamma={_config.GammaCompensation}, NightMode={_config.NightModeEnabled}({_config.NightModeType}, blend={_currentNightBlend:F2}), PixelShift={_config.PixelShiftEnabled}, SyncBackdrop={_config.SyncTaskbarBackdrop}, RestoreOnExit={_config.RestoreWallpaperOnExit}");
+            sb.AppendLine($"- **Config:** AllHdr={_config.AllHdr}, Exposure={_config.Exposure:F2}, PeakCap={_config.PeakNitsCap:F0}, Scale={_config.ScaleMode}, Gamma={_config.GammaCompensation}, NightMode={_config.NightModeEnabled}({_config.NightModeType}, blend={_currentNightBlend:F2}), PixelShift={_config.PixelShiftEnabled}, IdleBlackout={_config.IdleBlackoutMinutes}m, SyncBackdrop={_config.SyncTaskbarBackdrop}, RestoreOnExit={_config.RestoreWallpaperOnExit}");
 
             sb.AppendLine("- **Monitors:**");
             var mons = QueryMonitors();
@@ -2812,6 +3491,13 @@ internal sealed class TrayWallpaperContext : ApplicationContext
                         line = line.Replace(userProfile, "<USER_DIR>", StringComparison.OrdinalIgnoreCase);
                     if (!string.IsNullOrEmpty(userName) && userName.Length >= 2)
                         line = line.Replace($"\\{userName}\\", "\\<USER>\\", StringComparison.OrdinalIgnoreCase);
+                    // Mask absolute file paths on all drives (C:\, D:\, etc.) and UNC paths, preserving file extension if present
+                    line = Regex.Replace(line, @"(?i)(?<![A-Za-z0-9_])[A-Z]:\\[^\r\n""'<>|]+", m =>
+                    {
+                        string ext = Path.GetExtension(m.Value.TrimEnd(')', ',', ';', '.'));
+                        return !string.IsNullOrEmpty(ext) && ext.Length <= 8 ? $"<PATH>{ext}" : "<PATH>";
+                    });
+                    line = Regex.Replace(line, @"\\\\[^\s""'<>|]+", "<UNC_PATH>");
                     sb.AppendLine(line);
                 }
                 sb.AppendLine("```");
@@ -2872,19 +3558,23 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         _slideshowMenu.DropDownItems.Add(item);
     }
 
-    private void AddGammaOption(string label, string modeValue)
+    private void SetBlackoutScope(string scope)
     {
-        var item = new ToolStripMenuItem(label)
+        _config.BlackoutScope = scope;
+        Program.SaveConfig(_config);
+        if (IsBlackoutActive)
         {
-            Checked = _config.GammaCompensation.Equals(modeValue, StringComparison.OrdinalIgnoreCase)
-        };
-        item.Click += (_, _) =>
-        {
-            _config.GammaCompensation = modeValue;
-            Program.SaveConfig(_config);
-            RerenderAllSurfacesInPlace(refreshMonitors: true, log: true);
-        };
-        _gammaMenu.DropDownItems.Add(item);
+            ApplyActiveBlackoutPresentation(isIdleMode: _idleBlackout && !_manualBlackout);
+            if (IsFullScreenBlackoutMode && _config.SyncTaskbarBackdrop)
+                SyncSdrBackdropIfEnabled();
+        }
+    }
+
+    private void SetGlobalGammaCompensation(string modeValue)
+    {
+        _config.GammaCompensation = modeValue;
+        Program.SaveConfig(_config);
+        RerenderAllSurfacesInPlace(refreshMonitors: true, log: true);
     }
 
     private void UpdateStatusText(string text)
@@ -2896,8 +3586,8 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
     private static void CompactManagedHeap()
     {
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        // Non-blocking optimized collection avoids stalling the WinForms UI thread during image loads
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
     }
 
     private static Icon LoadAppIcon()
@@ -3123,6 +3813,22 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         var peakMap = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         var dxgiHdrMap = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (_dxgiFactory != null && !_dxgiFactory.IsCurrent)
+        {
+            try
+            {
+                if (DXGI.CreateDXGIFactory1<IDXGIFactory4>(out var freshFactory).Success && freshFactory != null)
+                {
+                    _dxgiFactory.Dispose();
+                    _dxgiFactory = freshFactory;
+                    Program.Log("DXGI factory was stale (IsCurrent=false); recreated IDXGIFactory4");
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"DXGI factory refresh warning: {ex.Message}");
+            }
+        }
         if (_dxgiFactory != null)
         {
             try
@@ -3196,14 +3902,16 @@ internal sealed class TrayWallpaperContext : ApplicationContext
             _cacheEvictTimer.Dispose();
             _nightModeTimer.Dispose();
             _pixelShiftTimer.Dispose();
+            _idleBlackoutTimer.Dispose();
+            MonitorIdentifyOverlay.DismissAll();
+            BlackoutOverlay.DisposeStaticResources();
             _eventWatcher.UpdateHotkeys(false);
             _eventWatcher.DestroyHandle();
             _nightModeForm?.Close();
             _nightModeForm?.Dispose();
             _monitorsForm?.Close();
             _monitorsForm?.Dispose();
-            foreach (var bmp in _thumbnailCache.Values) bmp.Dispose();
-            _thumbnailCache.Clear();
+            DisposeThumbnailCache();
             _menuGlowHost.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
@@ -3218,9 +3926,12 @@ internal sealed class TrayWallpaperContext : ApplicationContext
     private static class Native
     {
         public const int GWL_STYLE = -16;
+        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const uint WS_POPUP = 0x80000000;
         public const uint WS_CHILD = 0x40000000;
         public const uint WS_VISIBLE = 0x10000000;
+        public const uint WS_CAPTION = 0x00C00000;
+        public const uint WS_THICKFRAME = 0x00040000;
         public const uint WS_EX_TRANSPARENT = 0x00000020;
         public const uint WS_EX_TOOLWINDOW = 0x00000080;
         public const uint WS_EX_LAYERED = 0x00080000;
@@ -3236,6 +3947,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         public const uint GW_HWNDNEXT = 2;
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_NOREPEAT = 0x4000;
 
         public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -3243,6 +3955,7 @@ internal sealed class TrayWallpaperContext : ApplicationContext
 
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct WNDCLASSEX
         {
@@ -3297,7 +4010,9 @@ internal sealed class TrayWallpaperContext : ApplicationContext
         [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
         [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int pquns);
 
         [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint p, out uint m);

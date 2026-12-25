@@ -42,10 +42,12 @@ internal static class SdrBackdropSync
         public Vector4 GmGamma;
         public Vector4 GmOffsetSdr;
         public Vector4 GmOffsetHdr;
+        public Vector4 ExtraParams;
     }
 
     private sealed class CapturedBackdrop
     {
+        public string MonitorTargetPath = "";
         public Rectangle MonitorRect;
         public string OutputPngPath = "";
         public int OutW;
@@ -53,6 +55,19 @@ internal static class SdrBackdropSync
         public int RowBytes;
         public IntPtr NativePixels;
     }
+
+    private enum DESKTOP_WALLPAPER_POSITION
+    {
+        Center = 0,
+        Tile = 1,
+        Stretch = 2,
+        Fit = 3,
+        Fill = 4,
+        Span = 5
+    }
+
+    private const string SolidColorPrefix = "__SOLID_COLOR__:";
+    private const string OrigPositionKey = "__ORIG_POSITION__";
 
     [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IDesktopWallpaper
@@ -64,6 +79,10 @@ internal static class SdrBackdropSync
         string GetMonitorDevicePathAt(uint monitorIndex);
         uint GetMonitorDevicePathCount();
         void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID, out RECT displayRect);
+        void SetBackgroundColor(uint color);
+        uint GetBackgroundColor();
+        void SetPosition(DESKTOP_WALLPAPER_POSITION position);
+        DESKTOP_WALLPAPER_POSITION GetPosition();
     }
 
     [ComImport, Guid("C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD")]
@@ -164,7 +183,8 @@ internal static class SdrBackdropSync
             gmOffSdr = new Vector4(g.OffsetSdr, 0f);
             gmOffHdr = new Vector4(g.OffsetHdr, 0f);
             gmBaseIsHdr = g.BaseRenditionIsHdr ? 1f : 0f;
-            gmWeight = g.BaseRenditionIsHdr ? 1.0f : 0.0f;
+            // SDR thumbnail target: gmWeight = 0.0 -> uses SDR base (w=0) or applies full HDR->SDR gain map (w=1)
+            gmWeight = 0.0f;
         }
 
         float srcMaxNits = img.EstimatedPeakNits > 250f ? img.EstimatedPeakNits : 1200f;
@@ -186,7 +206,8 @@ internal static class SdrBackdropSync
             GmMax = gmMax,
             GmGamma = gmGamma,
             GmOffsetSdr = gmOffSdr,
-            GmOffsetHdr = gmOffHdr
+            GmOffsetHdr = gmOffHdr,
+            ExtraParams = new Vector4(img.IsLimitedRange ? 1f : 0f, 0f, img.IsPreLinearized ? 1f : 0f, 0f)
         };
 
         var mappedCb = ctx.Map(_cachedCb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
@@ -317,8 +338,8 @@ internal static class SdrBackdropSync
                     gmOffSdr = new Vector4(g.OffsetSdr, 0f);
                     gmOffHdr = new Vector4(g.OffsetHdr, 0f);
                     gmBaseIsHdr = g.BaseRenditionIsHdr ? 1f : 0f;
-                    // For standard SDR-base Ultra HDR, use the authored SDR base directly instead of round-tripping through HDR+BT.2390
-                    gmWeight = g.BaseRenditionIsHdr ? 1.0f : 0.0f;
+                    // SDR backdrop target: gmWeight = 0.0 -> uses SDR base (w=0) or applies full HDR->SDR gain map (w=1)
+                    gmWeight = 0.0f;
                 }
 
                 float srcMaxNits = img.EstimatedPeakNits > 250f ? img.EstimatedPeakNits : 1200f;
@@ -393,6 +414,7 @@ internal static class SdrBackdropSync
                 string uniquePngPath = Path.Combine(appDir, $"backdrop_sdr_{idx}_g{gen}.png");
                 captured.Add(new CapturedBackdrop
                 {
+                    MonitorTargetPath = mon.TargetPath,
                     MonitorRect = mon.Bounds,
                     OutputPngPath = uniquePngPath,
                     OutW = outW,
@@ -416,13 +438,13 @@ internal static class SdrBackdropSync
             {
                 if (Volatile.Read(ref _syncGeneration) != gen) return;
 
-                var applyList = new List<(Rectangle rect, string path)>(captured.Count);
+                var applyList = new List<(string targetPath, Rectangle rect, string path)>(captured.Count);
                 foreach (var c in captured)
                 {
                     if (Volatile.Read(ref _syncGeneration) != gen) return;
                     SaveNativePixelsToPng(c.NativePixels, c.OutW, c.OutH, c.RowBytes, c.OutputPngPath);
                     createdPaths.Add(c.OutputPngPath);
-                    applyList.Add((c.MonitorRect, c.OutputPngPath));
+                    applyList.Add((c.MonitorTargetPath, c.MonitorRect, c.OutputPngPath));
                 }
 
                 if (Volatile.Read(ref _syncGeneration) != gen)
@@ -464,6 +486,75 @@ internal static class SdrBackdropSync
         }
     }
 
+    public static void SyncSolidBlackBackdropAsync(List<MonitorTarget> monitors, Action<Action> invokeOnUiThread)
+    {
+        if (monitors.Count == 0) return;
+
+        int gen = Interlocked.Increment(ref _syncGeneration);
+        var targets = new List<(string targetPath, Rectangle rect, int w, int h)>(monitors.Count);
+        foreach (var m in monitors)
+        {
+            int srcW = Math.Max(1, m.Bounds.Width);
+            int srcH = Math.Max(1, m.Bounds.Height);
+            double scale = Math.Min(1.0, 1920.0 / Math.Max(srcW, srcH));
+            int outW = Math.Max(64, (int)Math.Round(srcW * scale));
+            int outH = Math.Max(64, (int)Math.Round(srcH * scale));
+            targets.Add((m.TargetPath, m.Bounds, outW, outH));
+        }
+
+        Task.Run(() =>
+        {
+            var createdPaths = new List<string>(targets.Count);
+            try
+            {
+                if (Volatile.Read(ref _syncGeneration) != gen) return;
+
+                string appDir = Program.GetAppDataDir();
+                var applyList = new List<(string targetPath, Rectangle rect, string path)>(targets.Count);
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    if (Volatile.Read(ref _syncGeneration) != gen)
+                    {
+                        DeleteFilesQuietly(createdPaths);
+                        return;
+                    }
+                    // Full-aspect generation-unique pure black PNG ensures Windows DWM invalidates cached backdrop textures
+                    string blackPath = Path.Combine(appDir, $"backdrop_sdr_blackout_{i}_g{gen}.png");
+                    using (var bmp = new Bitmap(targets[i].w, targets[i].h, PixelFormat.Format24bppRgb))
+                    {
+                        using (var g = Graphics.FromImage(bmp))
+                            g.Clear(System.Drawing.Color.Black);
+                        bmp.Save(blackPath, ImageFormat.Png);
+                    }
+                    createdPaths.Add(blackPath);
+                    applyList.Add((targets[i].targetPath, targets[i].rect, blackPath));
+                }
+
+                if (Volatile.Read(ref _syncGeneration) != gen)
+                {
+                    DeleteFilesQuietly(createdPaths);
+                    return;
+                }
+
+                invokeOnUiThread(() =>
+                {
+                    if (Volatile.Read(ref _syncGeneration) != gen)
+                    {
+                        DeleteFilesQuietly(createdPaths);
+                        return;
+                    }
+                    ApplyBackdropsOnSta(applyList);
+                    CleanupStaleBackdropFiles(createdPaths);
+                });
+            }
+            catch (Exception ex)
+            {
+                DeleteFilesQuietly(createdPaths);
+                Program.Log($"SDR blackout backdrop sync warning: {ex.Message}");
+            }
+        });
+    }
+
     private static void CleanupStaleBackdropFiles(IEnumerable<string> keepPaths)
     {
         try
@@ -501,7 +592,7 @@ internal static class SdrBackdropSync
         bmp.Save(outputPngPath, ImageFormat.Png);
     }
 
-    private static void ApplyBackdropsOnSta(List<(Rectangle rect, string path)> applyList)
+    private static void ApplyBackdropsOnSta(List<(string targetPath, Rectangle rect, string path)> applyList)
     {
         object? comObj = null;
         try
@@ -512,8 +603,28 @@ internal static class SdrBackdropSync
             bool backupDirty = false;
             string appDir = Program.GetAppDataDir();
 
+            if (!backup.ContainsKey(OrigPositionKey))
+            {
+                try
+                {
+                    backup[OrigPositionKey] = ((int)dw.GetPosition()).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    backupDirty = true;
+                }
+                catch { }
+            }
+
+            try
+            {
+                if (dw.GetPosition() != DESKTOP_WALLPAPER_POSITION.Fill)
+                    dw.SetPosition(DESKTOP_WALLPAPER_POSITION.Fill);
+            }
+            catch { }
+
             uint count = dw.GetMonitorDevicePathCount();
             int applied = 0;
+
+            // If all connected monitors share a single target path (e.g. single-monitor PC or global Blackout),
+            // also update global TranscodedWallpaper cleanly when count == applyList.Count and all paths match.
             for (uint i = 0; i < count; i++)
             {
                 string id = dw.GetMonitorDevicePathAt(i);
@@ -521,29 +632,46 @@ internal static class SdrBackdropSync
                 {
                     dw.GetMonitorRECT(id, out var r);
                     var monRect = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
-                    foreach (var (rect, path) in applyList)
+                    string? matchedPath = null;
+                    foreach (var (targetPath, rect, path) in applyList)
                     {
-                        if (rect == monRect)
+                        if ((!string.IsNullOrWhiteSpace(targetPath) && id.Equals(targetPath, StringComparison.OrdinalIgnoreCase))
+                            || rect == monRect)
                         {
-                            if (!backup.ContainsKey(id))
-                            {
-                                try
-                                {
-                                    string current = dw.GetWallpaper(id);
-                                    if (!string.IsNullOrWhiteSpace(current)
-                                        && !current.StartsWith(appDir, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        backup[id] = current;
-                                        backupDirty = true;
-                                    }
-                                }
-                                catch { }
-                            }
-
-                            dw.SetWallpaper(id, path);
-                            applied++;
+                            matchedPath = path;
                             break;
                         }
+                    }
+
+                    if (matchedPath != null)
+                    {
+                        if (!backup.ContainsKey(id))
+                        {
+                            try
+                            {
+                                string current = "";
+                                try { current = dw.GetWallpaper(id) ?? ""; } catch { current = ""; }
+                                if (string.IsNullOrWhiteSpace(current))
+                                {
+                                    uint bgColor = 0;
+                                    try { bgColor = dw.GetBackgroundColor(); } catch { }
+                                    backup[id] = $"{SolidColorPrefix}0x{bgColor:X8}";
+                                    backupDirty = true;
+                                }
+                                else if (!current.StartsWith(appDir, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    backup[id] = current;
+                                    backupDirty = true;
+                                }
+                            }
+                            catch { }
+                        }
+
+                        if (count == 1)
+                            dw.SetWallpaper(null!, matchedPath);
+                        else
+                            dw.SetWallpaper(id, matchedPath);
+                        applied++;
                     }
                 }
                 catch { }
@@ -563,6 +691,30 @@ internal static class SdrBackdropSync
             if (comObj != null)
                 Marshal.ReleaseComObject(comObj);
         }
+    }
+
+    private static bool TryRestoreSingleMonitor(IDesktopWallpaper dw, string monitorId, string savedValue)
+    {
+        if (string.IsNullOrWhiteSpace(savedValue))
+            return false;
+
+        if (savedValue.StartsWith(SolidColorPrefix, StringComparison.Ordinal))
+        {
+            string hex = savedValue.Substring(SolidColorPrefix.Length).Trim();
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                hex = hex.Substring(2);
+            if (uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out uint colorRef))
+                dw.SetBackgroundColor(colorRef);
+            dw.SetWallpaper(monitorId, "");
+            return true;
+        }
+
+        if (File.Exists(savedValue))
+        {
+            dw.SetWallpaper(monitorId, savedValue);
+            return true;
+        }
+        return false;
     }
 
     // Automatically restores original Windows wallpaper on any monitor that was previously synced
@@ -593,11 +745,8 @@ internal static class SdrBackdropSync
                     var monRect = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
                     if (!activeTargetRects.Contains(monRect))
                     {
-                        if (!string.IsNullOrWhiteSpace(origPath) && File.Exists(origPath))
-                        {
-                            dw.SetWallpaper(id, origPath);
+                        if (TryRestoreSingleMonitor(dw, id, origPath))
                             restored++;
-                        }
                         toRemove.Add(id);
                     }
                 }
@@ -640,16 +789,25 @@ internal static class SdrBackdropSync
             int restored = 0;
             foreach (var kv in backup)
             {
-                if (!string.IsNullOrWhiteSpace(kv.Value) && File.Exists(kv.Value))
+                if (kv.Key.StartsWith("__", StringComparison.Ordinal))
+                    continue;
+
+                try
                 {
-                    try
-                    {
-                        dw.SetWallpaper(kv.Key, kv.Value);
+                    if (TryRestoreSingleMonitor(dw, kv.Key, kv.Value))
                         restored++;
-                    }
-                    catch { }
                 }
+                catch { }
             }
+
+            if (backup.TryGetValue(OrigPositionKey, out string? posStr)
+                && int.TryParse(posStr, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int posVal)
+                && posVal >= 0 && posVal <= (int)DESKTOP_WALLPAPER_POSITION.Span)
+            {
+                try { dw.SetPosition((DESKTOP_WALLPAPER_POSITION)posVal); }
+                catch { }
+            }
+
             if (restored > 0)
                 Program.Log($"Restored original Windows wallpaper on {restored} monitor(s)");
         }

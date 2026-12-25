@@ -10,7 +10,8 @@ internal enum ColorPrimaries
 {
     Bt709 = 0,
     Bt2020 = 1,
-    DisplayP3 = 2
+    DisplayP3 = 2,
+    AcesCg = 3
 }
 
 internal enum TransferFunction
@@ -26,6 +27,8 @@ internal sealed class ImageColorInfo
 {
     public ColorPrimaries Primaries = ColorPrimaries.Bt709;
     public TransferFunction Transfer = TransferFunction.Srgb;
+    public bool IsLimitedRange;
+    public bool PrimariesUnspecified;
     public bool DetectedFromContainer;
     public string SourceTag = "default";
 }
@@ -77,7 +80,8 @@ internal static class ColorMetadataParser
             {
                 byte cp = iccBytes[dataOff + 8];
                 byte tc = iccBytes[dataOff + 9];
-                var cicp = FromCicp(cp, tc, "ICC-cicp");
+                bool fullRange = iccBytes[dataOff + 11] != 0;
+                var cicp = FromCicp(cp, tc, fullRange, "ICC-cicp");
                 if (cicp != null) return cicp;
             }
 
@@ -236,7 +240,7 @@ internal static class ColorMetadataParser
             if (type == 0x63494350 && len >= 4) // 'cICP'
             {
                 if (fs.Read(data) == 4)
-                    return FromCicp(data[0], data[1], "PNG-cICP");
+                    return FromCicp(data[0], data[1], fullRange: data[3] != 0, "PNG-cICP");
             }
             else if (type == 0x49444154 || type == 0x49454E44) // 'IDAT' or 'IEND'
             {
@@ -287,12 +291,16 @@ internal static class ColorMetadataParser
                 if (payloadLen > 4 && payloadLen <= 4 * 1024 * 1024)
                 {
                     byte[] metaBuf = new byte[payloadLen];
-                    int read = fs.Read(metaBuf, 0, (int)payloadLen);
-                    if (read > 4)
+                    try
                     {
-                        var info = ParseIsoBmffMetaPayload(metaBuf.AsSpan(4, read - 4)); // skip 4-byte FullBox version+flags
-                        if (info != null) return info;
+                        fs.ReadExactly(metaBuf, 0, (int)payloadLen);
                     }
+                    catch (EndOfStreamException)
+                    {
+                        break;
+                    }
+                    var info = ParseIsoBmffMetaPayload(metaBuf.AsSpan(4, (int)payloadLen - 4)); // skip 4-byte FullBox version+flags
+                    if (info != null) return info;
                 }
             }
 
@@ -334,19 +342,31 @@ internal static class ColorMetadataParser
 
         if (primaryItemId.HasValue && ipmaMap.TryGetValue(primaryItemId.Value, out var propIndices))
         {
-            // Prefer explicit 'nclx' over ICC if multiple colr boxes are attached to the primary item
-            ImageColorInfo? fallbackPrimary = null;
+            // Prefer explicit 'nclx' over ICC if multiple colr boxes are attached to the primary item,
+            // merging primaries from an accompanying ICC box when nclx specifies cp=2 (Unspecified).
+            ImageColorInfo? nclxPrimary = null;
+            ImageColorInfo? iccPrimary = null;
             foreach (int idx in propIndices)
             {
                 if (colrByPropertyIndex.TryGetValue(idx, out var ci))
                 {
                     if (ci.SourceTag.StartsWith("ISOBMFF-nclx", StringComparison.Ordinal))
-                        return ci;
-                    fallbackPrimary ??= ci;
+                        nclxPrimary ??= ci;
+                    else
+                        iccPrimary ??= ci;
                 }
             }
-            if (fallbackPrimary != null)
-                return fallbackPrimary;
+            if (nclxPrimary != null)
+            {
+                if (nclxPrimary.PrimariesUnspecified && iccPrimary != null && !iccPrimary.PrimariesUnspecified)
+                {
+                    nclxPrimary.Primaries = iccPrimary.Primaries;
+                    nclxPrimary.PrimariesUnspecified = false;
+                }
+                return nclxPrimary;
+            }
+            if (iccPrimary != null)
+                return iccPrimary;
         }
 
         return firstColr;
@@ -452,7 +472,9 @@ internal static class ColorMetadataParser
         {
             ushort cp = BinaryPrimitives.ReadUInt16BigEndian(colr.Slice(4, 2));
             ushort tc = BinaryPrimitives.ReadUInt16BigEndian(colr.Slice(6, 2));
-            return FromCicp(cp, tc, "ISOBMFF-nclx");
+            // ISO/IEC 14496-12 nclx byte 10: bit 7 = full_range_flag (1 = full range, 0 = limited range 16-235 / 64-940)
+            bool fullRange = colr.Length < 11 || (colr[10] & 0x80) != 0;
+            return FromCicp(cp, tc, fullRange, "ISOBMFF-nclx");
         }
         if ((colourType == 0x70726F66 || colourType == 0x72494343) && colr.Length > 136) // 'prof' or 'rICC'
         {
@@ -492,10 +514,10 @@ internal static class ColorMetadataParser
         return true;
     }
 
-    private static ImageColorInfo? FromCicp(int primaries, int transfer, string sourceTag)
+    internal static ImageColorInfo? FromCicp(int primaries, int transfer, bool fullRange, string sourceTag)
     {
-        // CICP value 2 = Unspecified; if both are unspecified, fall back to other tags/heuristics
-        if (primaries == 2 && transfer == 2)
+        // CICP value 2 = Unspecified; if both are unspecified and range is full, fall back to other tags/heuristics
+        if (primaries == 2 && transfer == 2 && fullRange)
             return null;
 
         var cp = primaries switch
@@ -511,12 +533,15 @@ internal static class ColorMetadataParser
             8 => TransferFunction.LinearScRgb,
             _ => TransferFunction.Srgb
         };
+        string rangeTag = fullRange ? "" : ",limited";
         return new ImageColorInfo
         {
             Primaries = cp,
             Transfer = tf,
+            IsLimitedRange = !fullRange,
+            PrimariesUnspecified = (primaries == 2),
             DetectedFromContainer = true,
-            SourceTag = $"{sourceTag}(cp={primaries},tc={transfer})"
+            SourceTag = $"{sourceTag}(cp={primaries},tc={transfer}{rangeTag})"
         };
     }
 }

@@ -27,19 +27,71 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(Point pt, uint dwFlags);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
-    private static float GetTargetDpiScale(ToolStrip strip)
+    internal static float GetTargetDpiScale(ToolStrip? strip)
     {
         try
         {
-            IntPtr hmon = MonitorFromPoint(Cursor.Position, 2 /* MONITOR_DEFAULTTONEAREST */);
+            IntPtr hmon = IntPtr.Zero;
+            // Child submenus must always use their parent strip's monitor DPI so layout never mismatches
+            if (strip is ToolStripDropDown dd && dd.OwnerItem?.Owner is ToolStrip parent && parent.IsHandleCreated)
+                hmon = MonitorFromWindow(parent.Handle, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (hmon == IntPtr.Zero && strip != null && strip.IsHandleCreated && strip.Visible)
+                hmon = MonitorFromWindow(strip.Handle, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (hmon == IntPtr.Zero)
+                hmon = MonitorFromPoint(Cursor.Position, 2 /* MONITOR_DEFAULTTONEAREST */);
             if (hmon != IntPtr.Zero && GetDpiForMonitor(hmon, 0, out uint dpiX, out _) == 0 && dpiX >= 96)
                 return Math.Max(1.0f, dpiX / 96.0f);
         }
         catch { }
-        return Math.Max(1.0f, strip.DeviceDpi / 96.0f);
+        return Math.Max(1.0f, (strip?.DeviceDpi ?? 96) / 96.0f);
+    }
+
+    internal static void ClampDropDownToScreen(ToolStripDropDown dropDown)
+    {
+        if (dropDown.IsDisposed || !dropDown.Visible) return;
+
+        Screen targetScreen;
+        ToolStrip? parentStrip = dropDown.OwnerItem?.Owner;
+        if (parentStrip != null && parentStrip.IsHandleCreated)
+            targetScreen = Screen.FromHandle(parentStrip.Handle);
+        else if (dropDown is ContextMenuStrip cms && cms.SourceControl != null && cms.SourceControl.IsHandleCreated)
+            targetScreen = Screen.FromControl(cms.SourceControl);
+        else
+            targetScreen = Screen.FromPoint(Cursor.Position);
+
+        Rectangle bounds = targetScreen.Bounds;
+        Rectangle work = targetScreen.WorkingArea;
+        int x = dropDown.Left;
+        int y = dropDown.Top;
+        int w = dropDown.Width;
+        int h = dropDown.Height;
+
+        if (parentStrip != null && parentStrip.IsHandleCreated)
+        {
+            // Keep child submenus strictly on the parent's monitor; flip to the left if overflowing right edge
+            if (x + w > bounds.Right)
+                x = parentStrip.Left - w + 2;
+            if (x < bounds.Left)
+                x = bounds.Left;
+            if (x + w > bounds.Right)
+                x = Math.Max(bounds.Left, bounds.Right - w);
+        }
+        else
+        {
+            x = Math.Clamp(x, bounds.Left, Math.Max(bounds.Left, bounds.Right - w));
+        }
+
+        Rectangle vBounds = h <= work.Height ? work : bounds;
+        y = Math.Clamp(y, vBounds.Top, Math.Max(vBounds.Top, vBounds.Bottom - h));
+
+        if (x != dropDown.Left || y != dropDown.Top)
+            dropDown.Location = new Point(x, y);
     }
 
     private static void ApplyDpiMetrics(ToolStrip strip)
@@ -74,10 +126,13 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         menu.ForeColor = TextColor;
         menu.Font = SharedMenuFont;
         menu.ShowImageMargin = true;
+        menu.ShowCheckMargin = false;
         menu.Tag = theme;
         ApplyDpiMetrics(menu);
         menu.HandleCreated += (_, _) => { ApplyDpiMetrics(menu); EnableDarkRoundedWindow(menu.Handle); };
         menu.Opening += (_, _) => { ApplyDpiMetrics(menu); EnableDarkRoundedWindow(menu.Handle); };
+        menu.Opened += (_, _) => ClampDropDownToScreen(menu);
+        menu.SizeChanged += (_, _) => ClampDropDownToScreen(menu);
     }
 
     public static void StyleDropDown(ToolStripDropDown dropDown, GlowTheme theme)
@@ -85,9 +140,16 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         dropDown.BackColor = BgColor;
         dropDown.ForeColor = TextColor;
         dropDown.Tag = theme;
+        if (dropDown is ToolStripDropDownMenu ddm)
+        {
+            ddm.ShowImageMargin = true;
+            ddm.ShowCheckMargin = false;
+        }
         ApplyDpiMetrics(dropDown);
         dropDown.HandleCreated += (_, _) => { ApplyDpiMetrics(dropDown); EnableDarkRoundedWindow(dropDown.Handle); };
         dropDown.Opening += (_, _) => { ApplyDpiMetrics(dropDown); EnableDarkRoundedWindow(dropDown.Handle); };
+        dropDown.Opened += (_, _) => ClampDropDownToScreen(dropDown);
+        dropDown.SizeChanged += (_, _) => ClampDropDownToScreen(dropDown);
     }
 
     private static GlowTheme GetTheme(ToolStrip? strip) => strip?.Tag is GlowTheme t ? t : GlowTheme.Rainbow;
@@ -257,7 +319,7 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         var g = e.Graphics;
         var theme = GetTheme(e.ToolStrip);
         int w = Math.Max(4, e.AffectedBounds.Width);
-        int h = Math.Max(3, (int)MathF.Round(3f * (e.ToolStrip.DeviceDpi / 96f)));
+        int h = Math.Max(3, (int)MathF.Round(3f * GetTargetDpiScale(e.ToolStrip)));
         PaintTopGlowBar(g, w, h, theme);
 
         // On Windows 10 (build < 22000), DWMWA_BORDER_COLOR is unavailable so draw a crisp 1px border manually
@@ -274,7 +336,7 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         if (!e.Item.Selected || !e.Item.Enabled) return;
 
         var (hoverBg, hoverBorder, _) = GetThemeAccents(GetTheme(e.ToolStrip));
-        float scale = Math.Max(1.0f, (e.ToolStrip?.DeviceDpi ?? 96) / 96.0f);
+        float scale = GetTargetDpiScale(e.ToolStrip);
         int insetX = Math.Max(3, (int)MathF.Round(3f * scale));
         int rad = Math.Max(4, (int)MathF.Round(5f * scale));
         var g = e.Graphics;
@@ -298,12 +360,15 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         var (_, _, accent) = GetThemeAccents(GetTheme(e.ToolStrip));
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        float scale = Math.Max(1.0f, (e.ToolStrip?.DeviceDpi ?? 96) / 96.0f);
+        // Center strictly inside WinForms' allocated ImageRectangle and size proportionally to it
+        // so the checkmark never collides with item text or shrinks to the left edge at 100%..300% DPI.
         var r = e.ImageRectangle;
-        float cx = Math.Max(r.X + r.Width * 0.5f, 13.5f * scale);
+        float boxSize = Math.Max(10f, Math.Min(r.Width, r.Height));
+        float cx = r.X + r.Width * 0.5f;
         float cy = r.Y + r.Height * 0.5f;
+        float u = boxSize * 0.055f;
 
-        using var pen = new Pen(accent, Math.Max(1.6f, 1.9f * scale))
+        using var pen = new Pen(accent, Math.Clamp(boxSize * 0.105f, 1.5f, 3.2f))
         {
             StartCap = LineCap.Round,
             EndCap = LineCap.Round,
@@ -311,9 +376,9 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         };
         g.DrawLines(pen, new[]
         {
-            new PointF(cx - 4.0f * scale, cy),
-            new PointF(cx - 1.0f * scale, cy + 3.0f * scale),
-            new PointF(cx + 4.8f * scale, cy - 3.2f * scale)
+            new PointF(cx - 3.6f * u, cy + 0.2f * u),
+            new PointF(cx - 0.8f * u, cy + 2.9f * u),
+            new PointF(cx + 4.0f * u, cy - 2.8f * u)
         });
     }
 
@@ -325,7 +390,7 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
     {
-        float scale = Math.Max(1.0f, (e.ToolStrip?.DeviceDpi ?? 96) / 96.0f);
+        float scale = GetTargetDpiScale(e.ToolStrip);
         int inset = Math.Max(10, (int)MathF.Round(10f * scale));
         int y = e.Item.Height / 2;
         using var pen = new Pen(System.Drawing.Color.FromArgb(42, 48, 66));
@@ -350,16 +415,26 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     }
 }
 
-    // Non-HWND top spacer so ToolStripControlHost (brightness slider) never overlaps the 3px top RGB/HDR bar
+    // Non-HWND top spacer so ToolStripControlHost (brightness slider) never overlaps the DPI-scaled top RGB/HDR bar
     internal sealed class MenuTopSpacerItem : ToolStripItem
     {
+        private readonly float _baseHeight;
+
         public MenuTopSpacerItem(int height = 6)
         {
+            _baseHeight = height;
             AutoSize = false;
             Enabled = false;
             Size = new Size(1, height);
             Margin = Padding.Empty;
             Padding = Padding.Empty;
+        }
+
+        public void UpdateScale(float scale)
+        {
+            int h = Math.Max(4, (int)MathF.Round(_baseHeight * Math.Max(1.0f, scale)));
+            if (Size.Height != h)
+                Size = new Size(1, h);
         }
 
         public override Size GetPreferredSize(Size constrainingSize) => Size;
@@ -371,12 +446,13 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     private readonly Action<float> _onLiveChange;
     private readonly Action<float> _onCommit;
     private float _value = 1.0f; // 0.10 .. 1.50
+    private float _dpiScaleOverride;
     private bool _dragging;
 
     private const float MinVal = 0.10f;
     private const float MaxVal = 1.50f;
 
-    private float DpiScale => Math.Max(1.0f, DeviceDpi / 96.0f);
+    private float DpiScale => _dpiScaleOverride > 0f ? _dpiScaleOverride : Math.Max(1.0f, DeviceDpi / 96.0f);
     private int Scaled(float px) => (int)MathF.Round(px * DpiScale);
 
     public float ExposureValue
@@ -405,8 +481,10 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         UpdateScaledSize();
     }
 
-    public void UpdateScaledSize()
+    public void UpdateScaledSize(float? targetScale = null)
     {
+        if (targetScale.HasValue)
+            _dpiScaleOverride = Math.Max(1.0f, targetScale.Value);
         var sz = new Size(Scaled(224), Scaled(52));
         if (Size != sz)
         {
@@ -424,6 +502,7 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
     protected override void OnDpiChangedAfterParent(EventArgs e)
     {
         base.OnDpiChangedAfterParent(e);
+        _dpiScaleOverride = Math.Max(1.0f, DeviceDpi / 96.0f);
         UpdateScaledSize();
         Invalidate();
     }
@@ -532,5 +611,183 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         using var thumbPen = new Pen(System.Drawing.Color.FromArgb(255, 192, 46), Math.Max(1.5f, 2.0f * DpiScale));
         g.FillEllipse(thumbBrush, thumbRect);
         g.DrawEllipse(thumbPen, thumbRect);
+    }
+}
+
+// Inline single-row segmented selector for OLED Idle Blackout (Off / 5m / 10m / 15m / 30m).
+// Eliminates 3rd-level nested flyout menus so the Brightness submenu never spills onto another monitor.
+internal sealed class IdleBlackoutSelectorControl : Control
+{
+    private static readonly int[] Options = { 0, 5, 10, 15, 30 };
+
+    private readonly Action<int> _onSelect;
+    private int _selectedMinutes;
+    private int _hoverIndex = -1;
+    private float _dpiScaleOverride;
+
+    private float DpiScale => _dpiScaleOverride > 0f ? _dpiScaleOverride : Math.Max(1.0f, DeviceDpi / 96.0f);
+    private int Scaled(float px) => Math.Max(1, (int)MathF.Round(px * DpiScale));
+
+    public int SelectedMinutes
+    {
+        get => _selectedMinutes;
+        set
+        {
+            if (_selectedMinutes != value)
+            {
+                _selectedMinutes = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public IdleBlackoutSelectorControl(int initialMinutes, Action<int> onSelect)
+    {
+        _selectedMinutes = initialMinutes;
+        _onSelect = onSelect;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        BackColor = System.Drawing.Color.FromArgb(20, 23, 32);
+        Cursor = Cursors.Hand;
+        UpdateScaledSize();
+    }
+
+    public void UpdateScaledSize(float? targetScale = null)
+    {
+        if (targetScale.HasValue)
+            _dpiScaleOverride = Math.Max(1.0f, targetScale.Value);
+        var sz = new Size(Scaled(240), Scaled(50));
+        if (Size != sz)
+        {
+            Size = sz;
+            MinimumSize = sz;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UpdateScaledSize();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        _dpiScaleOverride = Math.Max(1.0f, DeviceDpi / 96.0f);
+        UpdateScaledSize();
+        Invalidate();
+    }
+
+    private Rectangle GetPillRect(int index)
+    {
+        int padX = Scaled(12);
+        int gap = Scaled(4);
+        int topY = Scaled(22);
+        int h = Scaled(23);
+        int availW = Math.Max(50, Width - padX * 2 - gap * (Options.Length - 1));
+        int w = availW / Options.Length;
+        int x = padX + index * (w + gap);
+        int extra = (index == Options.Length - 1) ? (Width - padX - (x + w)) : 0;
+        return new Rectangle(x, topY, Math.Max(10, w + extra), h);
+    }
+
+    private int HitTestPill(Point pt)
+    {
+        for (int i = 0; i < Options.Length; i++)
+        {
+            if (GetPillRect(i).Contains(pt))
+                return i;
+        }
+        return -1;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        int idx = HitTestPill(e.Location);
+        if (idx != _hoverIndex)
+        {
+            _hoverIndex = idx;
+            Invalidate();
+        }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        if (_hoverIndex != -1)
+        {
+            _hoverIndex = -1;
+            Invalidate();
+        }
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left)
+        {
+            int idx = HitTestPill(e.Location);
+            if (idx >= 0)
+            {
+                _selectedMinutes = Options[idx];
+                Invalidate();
+                _onSelect(_selectedMinutes);
+            }
+        }
+        base.OnMouseDown(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(BackColor);
+
+        int padX = Scaled(12);
+        using var headerFont = new Font("Segoe UI", Math.Max(9f, 11.2f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var pillFont = new Font("Segoe UI", Math.Max(9f, 11.0f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var pillFontBold = new Font("Segoe UI", Math.Max(9f, 11.0f * DpiScale), FontStyle.Bold, GraphicsUnit.Pixel);
+
+        TextRenderer.DrawText(g, Strings.IdleBlackoutHeader, headerFont,
+            new Rectangle(padX, Scaled(2), Math.Max(10, Width - padX * 2), Scaled(18)),
+            System.Drawing.Color.FromArgb(164, 174, 196),
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+        int rad = Math.Max(3, Scaled(4));
+        for (int i = 0; i < Options.Length; i++)
+        {
+            var r = GetPillRect(i);
+            bool active = _selectedMinutes == Options[i];
+            bool hovered = _hoverIndex == i;
+
+            using var path = BuildRoundRect(r, rad);
+            var bg = active
+                ? System.Drawing.Color.FromArgb(62, 48, 24)
+                : (hovered ? System.Drawing.Color.FromArgb(44, 48, 62) : System.Drawing.Color.FromArgb(30, 35, 48));
+            var border = active
+                ? System.Drawing.Color.FromArgb(228, 172, 48)
+                : (hovered ? System.Drawing.Color.FromArgb(88, 98, 126) : System.Drawing.Color.FromArgb(48, 56, 78));
+            var fg = active
+                ? System.Drawing.Color.FromArgb(255, 214, 96)
+                : System.Drawing.Color.FromArgb(218, 224, 238);
+
+            using (var fill = new SolidBrush(bg)) g.FillPath(fill, path);
+            using (var pen = new Pen(border, 1f)) g.DrawPath(pen, path);
+
+            TextRenderer.DrawText(g, Strings.IdleBlackoutShort(Options[i]), active ? pillFontBold : pillFont, r, fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    private static GraphicsPath BuildRoundRect(Rectangle r, int radius)
+    {
+        int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+        var path = new GraphicsPath();
+        if (d <= 0) { path.AddRectangle(r); return path; }
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 }

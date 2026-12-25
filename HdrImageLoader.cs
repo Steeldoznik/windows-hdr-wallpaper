@@ -38,6 +38,8 @@ internal sealed class LoadedHdrImage : IDisposable
     public int Height;
     public ColorPrimaries Primaries = ColorPrimaries.Bt709;
     public TransferFunction Transfer = TransferFunction.LinearScRgb;
+    public bool IsLimitedRange;
+    public bool IsPreLinearized;
     public UltraHdrParams? GainMapParams;
     public float EstimatedPeakNits;
     public string ShortTag = "";
@@ -107,6 +109,87 @@ internal static class HdrImageLoader
             || fmt == PixelFormat.Format128bppPRGBAFloat;
     }
 
+    private static bool Is8BitSourcePixelFormat(Guid fmt)
+    {
+        return fmt == PixelFormat.Format32bppBGR
+            || fmt == PixelFormat.Format32bppBGRA
+            || fmt == PixelFormat.Format32bppPBGRA
+            || fmt == PixelFormat.Format32bppRGBA
+            || fmt == PixelFormat.Format32bppPRGBA
+            || fmt == PixelFormat.Format24bppBGR
+            || fmt == PixelFormat.Format24bppRGB
+            || fmt == PixelFormat.Format8bppGray
+            || fmt == PixelFormat.Format8bppIndexed
+            || fmt == PixelFormat.Format4bppIndexed
+            || fmt == PixelFormat.Format1bppIndexed;
+    }
+
+    private static readonly Lazy<ushort[]> SrgbFullToHalfLut = new(() => Build16BitLinearLut(TransferFunction.Srgb, limitedRange: false));
+    private static readonly Lazy<ushort[]> SrgbLimitedToHalfLut = new(() => Build16BitLinearLut(TransferFunction.Srgb, limitedRange: true));
+    private static readonly Lazy<ushort[]> PqFullToHalfLut = new(() => Build16BitLinearLut(TransferFunction.PqSt2084, limitedRange: false));
+    private static readonly Lazy<ushort[]> PqLimitedToHalfLut = new(() => Build16BitLinearLut(TransferFunction.PqSt2084, limitedRange: true));
+    private static readonly Lazy<ushort[]> HlgFullToHalfLut = new(() => Build16BitLinearLut(TransferFunction.Hlg, limitedRange: false));
+    private static readonly Lazy<ushort[]> HlgLimitedToHalfLut = new(() => Build16BitLinearLut(TransferFunction.Hlg, limitedRange: true));
+
+    private static ushort[] Build16BitLinearLut(TransferFunction tf, bool limitedRange)
+    {
+        var lut = new ushort[65536];
+        const float lo = 16.0f / 255.0f;
+        float hi = (tf == TransferFunction.PqSt2084 || tf == TransferFunction.Hlg)
+            ? (940.0f / 1023.0f)
+            : (235.0f / 255.0f);
+        float invSpan = 1.0f / (hi - lo);
+
+        for (int i = 0; i < 65536; i++)
+        {
+            float v = i / 65535.0f;
+            if (limitedRange)
+                v = Math.Clamp((v - lo) * invSpan, 0f, 1f);
+
+            float lin = tf switch
+            {
+                TransferFunction.Srgb => v <= 0.04045f ? (v / 12.92f) : MathF.Pow((v + 0.055f) / 1.055f, 2.4f),
+                TransferFunction.PqSt2084 => PqScalarToNits(v) / 80.0f,
+                TransferFunction.Hlg => HlgInvOetfScalar(v),
+                _ => v
+            };
+            lut[i] = BitConverter.HalfToUInt16Bits((Half)Math.Clamp(lin, 0f, 65504f));
+        }
+        return lut;
+    }
+
+    private static float HlgInvOetfScalar(float hlg)
+    {
+        float v = Math.Clamp(hlg, 0f, 1f);
+        const float a = 0.17883277f;
+        const float b = 0.28466892f;
+        const float c = 0.55991073f;
+        return v <= 0.5f ? (v * v) / 3.0f : (MathF.Exp((v - c) / a) + b) / 12.0f;
+    }
+
+    private static unsafe void Linearize16BitBufferInPlace(ushort* buf, int w, int h, TransferFunction tf, bool limitedRange)
+    {
+        ushort[] lut = (tf, limitedRange) switch
+        {
+            (TransferFunction.PqSt2084, false) => PqFullToHalfLut.Value,
+            (TransferFunction.PqSt2084, true) => PqLimitedToHalfLut.Value,
+            (TransferFunction.Hlg, false) => HlgFullToHalfLut.Value,
+            (TransferFunction.Hlg, true) => HlgLimitedToHalfLut.Value,
+            (TransferFunction.Srgb, true) => SrgbLimitedToHalfLut.Value,
+            _ => SrgbFullToHalfLut.Value
+        };
+        ushort halfOne = BitConverter.HalfToUInt16Bits((Half)1.0f);
+        long count = (long)w * h;
+        for (long idx = 0; idx < count; idx++)
+        {
+            long p = idx * 4;
+            buf[p] = lut[buf[p]];
+            buf[p + 1] = lut[buf[p + 1]];
+            buf[p + 2] = lut[buf[p + 2]];
+            buf[p + 3] = halfOne;
+        }
+    }
+
     private static BitmapTransformOptions ReadExifOrientationTransform(IWICBitmapFrameDecode frame)
     {
         try
@@ -173,13 +256,14 @@ internal static class HdrImageLoader
                 return null;
 
             var contexts = new IWICColorContext[ctxCount];
-            for (int i = 0; i < ctxCount; i++)
-                contexts[i] = wic.CreateColorContext();
             try
             {
+                for (int i = 0; i < ctxCount; i++)
+                    contexts[i] = wic.CreateColorContext();
                 if (CallGetColorContexts(frame, ctxCount, contexts, out uint actualCount) != 0)
                     return null;
-                for (int i = 0; i < actualCount; i++)
+                uint countToRead = Math.Min(actualCount, ctxCount);
+                for (int i = 0; i < countToRead; i++)
                 {
                     if (contexts[i].Type == ColorContextType.Profile)
                     {
@@ -225,10 +309,25 @@ internal static class HdrImageLoader
             bool isLinearFloat = IsLinearFloatPixelFormat(srcFmt);
 
             // Detect color space: container cICP/nclx first, then embedded WIC ICC profile
-            var colorInfo = ColorMetadataParser.DetectFromContainer(path) ?? ReadWicIccColorInfo(wic, frame);
+            var colorInfo = ColorMetadataParser.DetectFromContainer(path);
+            if (colorInfo == null)
+            {
+                colorInfo = ReadWicIccColorInfo(wic, frame);
+            }
+            else if (colorInfo.PrimariesUnspecified)
+            {
+                // If nclx/cICP left primaries unspecified (cp=2), merge primaries from embedded ICC profile if present
+                var iccFallback = ReadWicIccColorInfo(wic, frame);
+                if (iccFallback != null && !iccFallback.PrimariesUnspecified)
+                {
+                    colorInfo.Primaries = iccFallback.Primaries;
+                    colorInfo.PrimariesUnspecified = false;
+                }
+            }
 
             TransferFunction transfer;
             ColorPrimaries primaries;
+            bool isLimitedRange = colorInfo?.IsLimitedRange ?? false;
             string tag;
             if (colorInfo != null && colorInfo.DetectedFromContainer)
             {
@@ -238,8 +337,8 @@ internal static class HdrImageLoader
                     : colorInfo.Transfer;
                 tag = colorInfo.SourceTag;
 
-                // Windows Microsoft.HEIFImageExtension silently tone-maps 10-bit PQ HEIC to 8-bit sRGB Format32bppBGR.
-                // Feeding those already-expanded 8-bit SDR pixels into PqToScRgb causes a 10000-nit blowout.
+                // Windows Microsoft.HEIFImageExtension silently tone-maps 10-bit PQ/HLG HEIC to 8-bit sRGB Format32bppBGR.
+                // Feeding those already-expanded 8-bit SDR pixels into PqToScRgb/HlgToScRgb causes a massive blowout.
                 string extLower = Path.GetExtension(path).ToLowerInvariant();
                 bool is8BitSdrWic = srcFmt == PixelFormat.Format32bppBGR
                                  || srcFmt == PixelFormat.Format32bppBGRA
@@ -247,12 +346,13 @@ internal static class HdrImageLoader
                                  || srcFmt == PixelFormat.Format24bppRGB
                                  || srcFmt == PixelFormat.Format32bppRGBA;
                 if ((extLower == ".heic" || extLower == ".heif" || extLower == ".hif")
-                    && transfer == TransferFunction.PqSt2084
+                    && (transfer == TransferFunction.PqSt2084 || transfer == TransferFunction.Hlg)
                     && is8BitSdrWic)
                 {
-                    Program.Log($"Warning ({Path.GetFileName(path)}): Windows HEIF WIC codec decoded PQ HEIC to 8-bit SDR; falling back to sRGB to avoid 10000-nit blowout.");
+                    Program.Log($"Warning ({Path.GetFileName(path)}): Windows HEIF WIC codec decoded {transfer} HEIC to 8-bit SDR; falling back to sRGB to avoid blowout.");
                     transfer = TransferFunction.Srgb;
                     primaries = ColorPrimaries.Bt709;
+                    isLimitedRange = false;
                     tag = "WIC-HEIF-8bit-SDR";
                 }
             }
@@ -260,6 +360,7 @@ internal static class HdrImageLoader
             {
                 primaries = ColorPrimaries.Bt709;
                 transfer = TransferFunction.LinearScRgb;
+                isLimitedRange = false;
                 tag = "WIC-LinearFloat";
             }
             else
@@ -288,11 +389,47 @@ internal static class HdrImageLoader
                 var size = source.Size;
                 int w = size.Width;
                 int h = size.Height;
+
+                // Fast hardware-linearized sRGB path for standard 8-bit full-range SDR images:
+                // halves VRAM vs 64bpp AND lets D3D11 GenerateMips filter in physically linear light.
+                bool useSrgb8Path = transfer == TransferFunction.Srgb && !isLimitedRange && Is8BitSourcePixelFormat(srcFmt);
+                if (useSrgb8Path)
+                {
+                    ValidateDimensions(w, h, 4, out uint stride8, out nuint byteCount8);
+                    using var converter8 = wic.CreateFormatConverter();
+                    converter8.Initialize(source, PixelFormat.Format32bppRGBA);
+
+                    void* nativeBuf8 = NativeMemory.Alloc(byteCount8);
+                    try
+                    {
+                        converter8.CopyPixels(new RectI(0, 0, w, h), stride8, (uint)byteCount8, (nint)nativeBuf8);
+                        var (tex8, srv8) = CreateMipmappedTexture(device, ctx, w, h, stride8, Format.R8G8B8A8_UNorm_SRgb, (IntPtr)nativeBuf8);
+                        string shortTag8 = FormatShortTag(transfer, primaries, 0f);
+                        return new LoadedHdrImage
+                        {
+                            MainTexture = tex8,
+                            MainSrv = srv8,
+                            Width = w,
+                            Height = h,
+                            Primaries = primaries,
+                            Transfer = transfer,
+                            IsLimitedRange = false,
+                            IsPreLinearized = true,
+                            EstimatedPeakNits = 0f,
+                            ShortTag = shortTag8,
+                            Description = $"{Path.GetFileName(path)} ({w}x{h}, {shortTag8}, {tag})"
+                        };
+                    }
+                    finally
+                    {
+                        NativeMemory.Free(nativeBuf8);
+                    }
+                }
+
                 ValidateDimensions(w, h, 8, out uint stride, out nuint byteCount);
 
-                bool useFp16 = (transfer == TransferFunction.LinearScRgb);
-                Guid targetWicFmt = useFp16 ? PixelFormat.Format64bppRGBAHalf : PixelFormat.Format64bppRGBA;
-                Format targetDxgiFmt = useFp16 ? Format.R16G16B16A16_Float : Format.R16G16B16A16_UNorm;
+                bool isNativeFp16 = (transfer == TransferFunction.LinearScRgb);
+                Guid targetWicFmt = isNativeFp16 ? PixelFormat.Format64bppRGBAHalf : PixelFormat.Format64bppRGBA;
 
                 using var converter = wic.CreateFormatConverter();
                 converter.Initialize(source, targetWicFmt);
@@ -302,8 +439,18 @@ internal static class HdrImageLoader
                 {
                     converter.CopyPixels(new RectI(0, 0, w, h), stride, (uint)byteCount, (nint)nativeBuf);
 
-                    float peakNits = EstimatePeakNits16Bit((ushort*)nativeBuf, w, h, useFp16, transfer);
-                    var (tex, srv) = CreateMipmappedTexture(device, ctx, w, h, stride, targetDxgiFmt, (IntPtr)nativeBuf);
+                    float peakNits = EstimatePeakNits16Bit((ushort*)nativeBuf, w, h, isNativeFp16, transfer, isLimitedRange);
+
+                    // Pre-linearize non-linear 16-bit PQ / HLG / sRGB / Limited Range in-place into FP16
+                    // so D3D11 GenerateMips filters in physically linear light without darkening highlights on 8K->1440p downscale.
+                    bool preLinearized = false;
+                    if (!isNativeFp16)
+                    {
+                        Linearize16BitBufferInPlace((ushort*)nativeBuf, w, h, transfer, isLimitedRange);
+                        preLinearized = true;
+                    }
+
+                    var (tex, srv) = CreateMipmappedTexture(device, ctx, w, h, stride, Format.R16G16B16A16_Float, (IntPtr)nativeBuf);
                     string shortTag = FormatShortTag(transfer, primaries, peakNits);
                     return new LoadedHdrImage
                     {
@@ -313,6 +460,8 @@ internal static class HdrImageLoader
                         Height = h,
                         Primaries = primaries,
                         Transfer = transfer,
+                        IsLimitedRange = isLimitedRange,
+                        IsPreLinearized = preLinearized,
                         EstimatedPeakNits = peakNits,
                         ShortTag = shortTag,
                         Description = $"{Path.GetFileName(path)} ({w}x{h}, {shortTag}, {tag})"
@@ -430,17 +579,17 @@ internal static class HdrImageLoader
         if (gm == null || gainStart <= 0 || gainLen <= 4)
             return null;
 
-        // 2. Decode primary SDR JPEG (extracting its real ICC primaries & EXIF orientation) and secondary Gain Map JPEG
+        // 2. Decode primary SDR JPEG as R8G8B8A8_UNorm_SRgb (hardware linear mipmaps) and secondary Gain Map JPEG as UNorm
         using var wic = new IWICImagingFactory();
         var (w, h, baseTex, baseSrv, primaries, orient) = DecodeJpegMemoryToUnorm(
-            wic, device, ctx, fileBytes, 0, gainStart, applyOrient: null, targetAspect: null);
+            wic, device, ctx, fileBytes, 0, gainStart, applyOrient: null, targetAspect: null, useSrgbFormat: true);
         ID3D11Texture2D gainTex;
         ID3D11ShaderResourceView gainSrv;
         ColorPrimaries gainPrimaries;
         try
         {
             (_, _, gainTex, gainSrv, gainPrimaries, _) = DecodeJpegMemoryToUnorm(
-                wic, device, ctx, fileBytes, gainStart, gainLen, applyOrient: orient, targetAspect: (float)w / Math.Max(1, h));
+                wic, device, ctx, fileBytes, gainStart, gainLen, applyOrient: orient, targetAspect: (float)w / Math.Max(1, h), useSrgbFormat: false);
         }
         catch
         {
@@ -453,7 +602,9 @@ internal static class HdrImageLoader
         if (!gm.UseBaseColourSpace && gainPrimaries != ColorPrimaries.Bt709)
             primaries = gainPrimaries;
 
-        float maxStops = MathF.Max(gm.GainMapMax.X, MathF.Max(gm.GainMapMax.Y, gm.GainMapMax.Z));
+        float maxStops = gm.BaseRenditionIsHdr
+            ? gm.HdrCapacityMax
+            : MathF.Max(gm.GainMapMax.X, MathF.Max(gm.GainMapMax.Y, gm.GainMapMax.Z));
         float estPeak = 203.0f * MathF.Pow(2.0f, Math.Clamp(maxStops, 0f, 6f));
         string shortTag = $"UltraHDR/{PrimariesLabel(primaries)} ~{estPeak:F0} nits";
 
@@ -467,6 +618,7 @@ internal static class HdrImageLoader
             Height = h,
             Primaries = primaries,
             Transfer = TransferFunction.UltraHdrGainMap,
+            IsPreLinearized = true,
             GainMapParams = gm,
             EstimatedPeakNits = estPeak,
             ShortTag = shortTag,
@@ -607,7 +759,7 @@ internal static class HdrImageLoader
     }
 
     // Parse ISO 21496-1 binary gain map metadata stored in APP2 ("urn:iso:std:iso:ts:21496:-1\0")
-    private static UltraHdrParams? TryParseIso21496App2(byte[] data, int startOffset)
+    internal static UltraHdrParams? TryParseIso21496App2(byte[] data, int startOffset)
     {
         int pos = startOffset + 2;
         while (pos + 4 < data.Length)
@@ -624,52 +776,86 @@ internal static class HdrImageLoader
             int segLen = (data[pos] << 8) | data[pos + 1];
             if (segLen < 2 || pos + segLen > data.Length) break;
 
-            if (marker == 0xE2 && segLen > 2 + Iso21496Signature.Length + 20)
+            if (marker == 0xE2 && segLen >= 2 + Iso21496Signature.Length + 5)
             {
                 int payOff = pos + 2;
                 var segSpan = data.AsSpan(payOff, segLen - 2);
                 if (segSpan.StartsWith(Iso21496Signature))
                 {
                     var p = segSpan.Slice(Iso21496Signature.Length);
-                    if (p.Length >= 5 + 16 + 40)
+                    if (p.Length >= 5)
                     {
                         ushort minVer = BinaryPrimitives.ReadUInt16BigEndian(p[..2]);
                         if (minVer != 0) return null;
                         byte flags = p[4];
                         bool multiChannel = (flags & 0x80) != 0;
                         bool useBaseColourSpace = (flags & 0x40) != 0;
+                        bool useCommonDenominator = (flags & 0x08) != 0;
+                        bool backwardDirection = (flags & 0x04) != 0;
+                        if (backwardDirection) return null;
+
                         int chCount = multiChannel ? 3 : 1;
-                        int expected = 5 + 16 + chCount * 40;
-                        if (p.Length < expected) return null;
-
-                        static float ReadURat(ReadOnlySpan<byte> s, int o)
-                        {
-                            uint n = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o, 4));
-                            uint d = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o + 4, 4));
-                            return d == 0 ? 0f : (float)n / d;
-                        }
-                        static float ReadSRat(ReadOnlySpan<byte> s, int o)
-                        {
-                            int n = BinaryPrimitives.ReadInt32BigEndian(s.Slice(o, 4));
-                            uint d = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o + 4, 4));
-                            return d == 0 ? 0f : (float)n / d;
-                        }
-
-                        float baseHeadroom = ReadURat(p, 5);
-                        float altHeadroom = ReadURat(p, 13);
-                        bool baseIsHdr = baseHeadroom > altHeadroom;
-
+                        float baseHeadroom;
+                        float altHeadroom;
                         float[] gMin = new float[3], gMax = new float[3], gGam = new float[3], oBase = new float[3], oAlt = new float[3];
-                        int cur = 21;
-                        for (int c = 0; c < chCount; c++)
+
+                        if (useCommonDenominator)
                         {
-                            gMin[c] = ReadSRat(p, cur);
-                            gMax[c] = ReadSRat(p, cur + 8);
-                            gGam[c] = Math.Max(0.01f, ReadURat(p, cur + 16));
-                            oBase[c] = ReadSRat(p, cur + 24);
-                            oAlt[c] = ReadSRat(p, cur + 32);
-                            cur += 40;
+                            int expected = 5 + 4 + 8 + chCount * 20;
+                            if (p.Length < expected) return null;
+
+                            uint commonDen = BinaryPrimitives.ReadUInt32BigEndian(p.Slice(5, 4));
+                            if (commonDen == 0) return null;
+                            float invDen = 1.0f / commonDen;
+
+                            baseHeadroom = BinaryPrimitives.ReadUInt32BigEndian(p.Slice(9, 4)) * invDen;
+                            altHeadroom = BinaryPrimitives.ReadUInt32BigEndian(p.Slice(13, 4)) * invDen;
+
+                            int cur = 17;
+                            for (int c = 0; c < chCount; c++)
+                            {
+                                gMin[c] = BinaryPrimitives.ReadInt32BigEndian(p.Slice(cur, 4)) * invDen;
+                                gMax[c] = BinaryPrimitives.ReadInt32BigEndian(p.Slice(cur + 4, 4)) * invDen;
+                                gGam[c] = Math.Max(0.01f, BinaryPrimitives.ReadUInt32BigEndian(p.Slice(cur + 8, 4)) * invDen);
+                                oBase[c] = BinaryPrimitives.ReadInt32BigEndian(p.Slice(cur + 12, 4)) * invDen;
+                                oAlt[c] = BinaryPrimitives.ReadInt32BigEndian(p.Slice(cur + 16, 4)) * invDen;
+                                cur += 20;
+                            }
                         }
+                        else
+                        {
+                            int expected = 5 + 16 + chCount * 40;
+                            if (p.Length < expected) return null;
+
+                            static float ReadURat(ReadOnlySpan<byte> s, int o)
+                            {
+                                uint n = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o, 4));
+                                uint d = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o + 4, 4));
+                                return d == 0 ? 0f : (float)n / d;
+                            }
+                            static float ReadSRat(ReadOnlySpan<byte> s, int o)
+                            {
+                                int n = BinaryPrimitives.ReadInt32BigEndian(s.Slice(o, 4));
+                                uint d = BinaryPrimitives.ReadUInt32BigEndian(s.Slice(o + 4, 4));
+                                return d == 0 ? 0f : (float)n / d;
+                            }
+
+                            baseHeadroom = ReadURat(p, 5);
+                            altHeadroom = ReadURat(p, 13);
+
+                            int cur = 21;
+                            for (int c = 0; c < chCount; c++)
+                            {
+                                gMin[c] = ReadSRat(p, cur);
+                                gMax[c] = ReadSRat(p, cur + 8);
+                                gGam[c] = Math.Max(0.01f, ReadURat(p, cur + 16));
+                                oBase[c] = ReadSRat(p, cur + 24);
+                                oAlt[c] = ReadSRat(p, cur + 32);
+                                cur += 40;
+                            }
+                        }
+
+                        bool baseIsHdr = baseHeadroom > altHeadroom;
                         if (!multiChannel)
                         {
                             gMin[1] = gMin[2] = gMin[0];
@@ -679,6 +865,7 @@ internal static class HdrImageLoader
                             oAlt[1] = oAlt[2] = oAlt[0];
                         }
 
+                        // OffsetSdr stores offsetBase, OffsetHdr stores offsetAlt (canonical ISO 21496-1 base -> alternate order)
                         return new UltraHdrParams
                         {
                             GainMapMin = new Vector3(gMin[0], gMin[1], gMin[2]),
@@ -690,7 +877,7 @@ internal static class HdrImageLoader
                             HdrCapacityMax = MathF.Max(baseHeadroom, altHeadroom),
                             BaseRenditionIsHdr = baseIsHdr,
                             UseBaseColourSpace = useBaseColourSpace,
-                            MetaSource = "ISO21496-1"
+                            MetaSource = useCommonDenominator ? "ISO21496-1(CD)" : "ISO21496-1"
                         };
                     }
                 }
@@ -734,7 +921,7 @@ internal static class HdrImageLoader
         return sb.ToString();
     }
 
-    private static UltraHdrParams? ParseUltraHdrXmp(string xmp)
+    internal static UltraHdrParams? ParseUltraHdrXmp(string xmp)
     {
         static Vector3? ReadVec3(string text, string key)
         {
@@ -779,14 +966,26 @@ internal static class HdrImageLoader
         var gamma = ReadVec3(xmp, "Gamma") ?? Vector3.One;
         gamma = new Vector3(Math.Max(0.01f, gamma.X), Math.Max(0.01f, gamma.Y), Math.Max(0.01f, gamma.Z));
 
-        float maxScalar = MathF.Max(max.Value.X, MathF.Max(max.Value.Y, max.Value.Z));
+        var rawMin = ReadVec3(xmp, "GainMapMin") ?? Vector3.Zero;
+        var rawMax = max.Value;
+        var rawOffSdr = ReadVec3(xmp, "OffsetSDR") ?? new Vector3(1.0f / 64.0f);
+        var rawOffHdr = ReadVec3(xmp, "OffsetHDR") ?? new Vector3(1.0f / 64.0f);
+
+        float maxScalar = MathF.Max(rawMax.X, MathF.Max(rawMax.Y, rawMax.Z));
+
+        // Canonicalize XMP (always SDR->HDR) into ISO 21496-1 base -> alternate direction & base/alt offsets
+        Vector3 canonMin = baseIsHdr ? -rawMin : rawMin;
+        Vector3 canonMax = baseIsHdr ? -rawMax : rawMax;
+        Vector3 canonOffBase = baseIsHdr ? rawOffHdr : rawOffSdr;
+        Vector3 canonOffAlt = baseIsHdr ? rawOffSdr : rawOffHdr;
+
         return new UltraHdrParams
         {
-            GainMapMin = ReadVec3(xmp, "GainMapMin") ?? Vector3.Zero,
-            GainMapMax = max.Value,
+            GainMapMin = canonMin,
+            GainMapMax = canonMax,
             Gamma = gamma,
-            OffsetSdr = ReadVec3(xmp, "OffsetSDR") ?? new Vector3(1.0f / 64.0f),
-            OffsetHdr = ReadVec3(xmp, "OffsetHDR") ?? new Vector3(1.0f / 64.0f),
+            OffsetSdr = canonOffBase,
+            OffsetHdr = canonOffAlt,
             HdrCapacityMin = ReadScalar(xmp, "HDRCapacityMin") ?? 0.0f,
             HdrCapacityMax = ReadScalar(xmp, "HDRCapacityMax") ?? maxScalar,
             BaseRenditionIsHdr = baseIsHdr,
@@ -803,7 +1002,8 @@ internal static class HdrImageLoader
             int offset,
             int length,
             BitmapTransformOptions? applyOrient,
-            float? targetAspect)
+            float? targetAspect,
+            bool useSrgbFormat)
     {
         byte[] slice = new byte[length];
         Buffer.BlockCopy(fullBytes, offset, slice, 0, length);
@@ -871,7 +1071,8 @@ internal static class HdrImageLoader
             try
             {
                 converter.CopyPixels(new RectI(0, 0, w, h), stride, (uint)byteCount, (nint)buf);
-                var (tex, srv) = CreateMipmappedTexture(device, ctx, w, h, stride, Format.R8G8B8A8_UNorm, (IntPtr)buf);
+                Format dxgiFmt = useSrgbFormat ? Format.R8G8B8A8_UNorm_SRgb : Format.R8G8B8A8_UNorm;
+                var (tex, srv) = CreateMipmappedTexture(device, ctx, w, h, stride, dxgiFmt, (IntPtr)buf);
                 return (w, h, tex, srv, primaries, orient);
             }
             finally
@@ -1051,7 +1252,7 @@ internal static class HdrImageLoader
                 }
             }
 
-            float peakNits = EstimatePeakNits16Bit(dst, w, h, isFp16: true, TransferFunction.LinearScRgb);
+            float peakNits = EstimatePeakNits16Bit(dst, w, h, isFp16: true, TransferFunction.LinearScRgb, isLimitedRange: false);
             var (tex, srv) = CreateMipmappedTexture(device, ctx, w, h, stride, Format.R16G16B16A16_Float, (IntPtr)nativeBuf);
             string shortTag = $"RGBE/Linear ~{peakNits:F0} nits";
             return new LoadedHdrImage
@@ -1074,11 +1275,13 @@ internal static class HdrImageLoader
     }
 
     // Fast strided sampling (~8000 samples, < 2 ms) to estimate the 99.9th percentile HDR peak luminance in nits
-    private static unsafe float EstimatePeakNits16Bit(ushort* buf, int w, int h, bool isFp16, TransferFunction tf)
+    private static unsafe float EstimatePeakNits16Bit(ushort* buf, int w, int h, bool isFp16, TransferFunction tf, bool isLimitedRange = false)
     {
         if (tf == TransferFunction.Srgb) return 0f;
         int step = Math.Max(1, (int)Math.Sqrt((double)w * h / 8000.0));
         var samples = new List<float>(8192);
+        const float limLo = 16.0f / 255.0f;
+        float limInvSpan = 1.0f / ((940.0f / 1023.0f) - limLo);
 
         for (int y = 0; y < h; y += step)
         {
@@ -1098,6 +1301,12 @@ internal static class HdrImageLoader
                     r = row[x * 4] / 65535.0f;
                     g = row[x * 4 + 1] / 65535.0f;
                     b = row[x * 4 + 2] / 65535.0f;
+                    if (isLimitedRange)
+                    {
+                        r = Math.Clamp((r - limLo) * limInvSpan, 0f, 1f);
+                        g = Math.Clamp((g - limLo) * limInvSpan, 0f, 1f);
+                        b = Math.Clamp((b - limLo) * limInvSpan, 0f, 1f);
+                    }
                 }
 
                 float peakCh = MathF.Max(r, MathF.Max(g, b));
@@ -1146,6 +1355,7 @@ internal static class HdrImageLoader
     {
         ColorPrimaries.Bt2020 => "BT.2020",
         ColorPrimaries.DisplayP3 => "P3",
+        ColorPrimaries.AcesCg => "ACEScg",
         _ => "BT.709"
     };
 

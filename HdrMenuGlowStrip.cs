@@ -125,7 +125,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
         {
             if (dropDown.IsDisposed || !dropDown.IsHandleCreated) return;
             lastHwnd = dropDown.Handle;
-            int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
+            int barH = Math.Max(3, (int)MathF.Round(3.0f * DarkHdrMenuRenderer.GetTargetDpiScale(dropDown)));
             ShowOrUpdate(lastHwnd, dropDown.Width, barH, theme);
         };
         dropDown.SizeChanged += (_, _) =>
@@ -133,7 +133,7 @@ internal sealed class HdrMenuGlowHost : IDisposable
             if (dropDown.Visible && !dropDown.IsDisposed && dropDown.IsHandleCreated)
             {
                 lastHwnd = dropDown.Handle;
-                int barH = Math.Max(3, (int)MathF.Round(3.0f * (dropDown.DeviceDpi / 96.0f)));
+                int barH = Math.Max(3, (int)MathF.Round(3.0f * DarkHdrMenuRenderer.GetTargetDpiScale(dropDown)));
                 ShowOrUpdate(lastHwnd, dropDown.Width, barH, theme);
             }
         };

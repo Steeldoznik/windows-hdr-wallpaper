@@ -55,6 +55,11 @@ internal sealed class MonitorsForm : Form
     private readonly Action<MonitorTarget> _onResetCustomWallpaper;
     private readonly Action<MonitorTarget, string?> _onSetGammaOverride;
     private readonly Action<MonitorTarget, string?> _onSetScaleOverride;
+    private readonly Action<MonitorTarget, float?> _onSetExposureOverride;
+    private readonly Action<MonitorTarget, float?> _onSetPeakCapOverride;
+    private readonly Action<List<MonitorTarget>> _onIdentifyMonitors;
+    private readonly Func<bool> _isHdrTestActive;
+    private readonly Action _onToggleHdrTest;
     private readonly Func<string, string, Bitmap?> _getThumbnail;
     private readonly Func<string, bool> _isSupportedFile;
 
@@ -64,6 +69,8 @@ internal sealed class MonitorsForm : Form
     private readonly Panel _allHdrBar;
     private readonly DarkToggleSwitch _allHdrToggle;
     private readonly Label _allHdrLabel;
+    private readonly DarkRoundedButton _identifyBtn;
+    private readonly DarkRoundedButton _hdrTestBtn;
     private readonly Label _dropHintLabel;
     private readonly FlowLayoutPanel _cardsPanel;
     private readonly List<Font> _cardFonts = new();
@@ -71,7 +78,11 @@ internal sealed class MonitorsForm : Form
     private Font? _titleOwnedFont;
     private Font? _allHdrOwnedFont;
     private Font? _dropHintOwnedFont;
+    private Font? _identifyOwnedFont;
+    private Font? _hdrTestOwnedFont;
+    private int _chromeBuiltForDpi;
     private bool _rebuilding;
+    private bool _rebuildQueued;
     private int _builtForDpi;
 
     private float DpiScale => Math.Max(1.0f, DeviceDpi / 96.0f);
@@ -106,6 +117,11 @@ internal sealed class MonitorsForm : Form
         Action<MonitorTarget> onResetCustomWallpaper,
         Action<MonitorTarget, string?> onSetGammaOverride,
         Action<MonitorTarget, string?> onSetScaleOverride,
+        Action<MonitorTarget, float?> onSetExposureOverride,
+        Action<MonitorTarget, float?> onSetPeakCapOverride,
+        Action<List<MonitorTarget>> onIdentifyMonitors,
+        Func<bool> isHdrTestActive,
+        Action onToggleHdrTest,
         Func<string, string, Bitmap?> getThumbnail,
         Func<string, bool> isSupportedFile)
     {
@@ -121,6 +137,11 @@ internal sealed class MonitorsForm : Form
         _onResetCustomWallpaper = onResetCustomWallpaper;
         _onSetGammaOverride = onSetGammaOverride;
         _onSetScaleOverride = onSetScaleOverride;
+        _onSetExposureOverride = onSetExposureOverride;
+        _onSetPeakCapOverride = onSetPeakCapOverride;
+        _onIdentifyMonitors = onIdentifyMonitors;
+        _isHdrTestActive = isHdrTestActive;
+        _onToggleHdrTest = onToggleHdrTest;
         _getThumbnail = getThumbnail;
         _isSupportedFile = isSupportedFile;
 
@@ -129,7 +150,7 @@ internal sealed class MonitorsForm : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None; // We handle exact PerMonitorV2 scaling cleanly via DeviceDpi
-        ShowInTaskbar = false;
+        ShowInTaskbar = true;
         KeyPreview = true;
         BackColor = BgColor;
         ForeColor = TextColor;
@@ -192,7 +213,7 @@ internal sealed class MonitorsForm : Form
         {
             if (_rebuilding) return;
             _onSetAllHdr(_allHdrToggle.Checked);
-            RebuildCards();
+            ScheduleRebuildCards();
         };
         _allHdrBar.Controls.Add(_allHdrToggle);
 
@@ -205,6 +226,20 @@ internal sealed class MonitorsForm : Form
         };
         _allHdrLabel.Click += (_, _) => _allHdrToggle.Checked = !_allHdrToggle.Checked;
         _allHdrBar.Controls.Add(_allHdrLabel);
+
+        _identifyOwnedFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        _identifyBtn = new DarkRoundedButton(Strings.IdentifyShort, isPrimary: false, DpiScale, _identifyOwnedFont);
+        _identifyBtn.Click += (_, _) => _onIdentifyMonitors(_queryMonitors());
+        _allHdrBar.Controls.Add(_identifyBtn);
+
+        _hdrTestOwnedFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        _hdrTestBtn = new DarkRoundedButton(Strings.HdrTestButton, isPrimary: false, DpiScale, _hdrTestOwnedFont);
+        _hdrTestBtn.Click += (_, _) =>
+        {
+            _onToggleHdrTest();
+            ScheduleRebuildCards();
+        };
+        _allHdrBar.Controls.Add(_hdrTestBtn);
 
         _dropHintLabel = new Label
         {
@@ -248,29 +283,89 @@ internal sealed class MonitorsForm : Form
         base.OnDpiChanged(e);
         if (!IsDisposed && _builtForDpi != DeviceDpi)
         {
+            ScheduleRebuildCards();
+        }
+    }
+
+    public void ScheduleRebuildCards()
+    {
+        if (IsDisposed || _rebuildQueued) return;
+        if (!IsHandleCreated)
+        {
             RebuildCards();
+            return;
+        }
+        _rebuildQueued = true;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                _rebuildQueued = false;
+                if (!IsDisposed && !Disposing)
+                    RebuildCards();
+            }));
+        }
+        catch
+        {
+            _rebuildQueued = false;
         }
     }
 
     private void ApplyChromeDpiLayout()
     {
-        _headerPanel.Height = S(44);
-        ReplaceOwnedFont(_titleLabel, ref _titleOwnedFont, new Font("Segoe UI Semibold", Math.Max(9f, 13.5f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
-        _titleLabel.Location = new Point(S(40), S(14));
-        _closeBtn.Size = new Size(S(32), S(28));
-        _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
+        bool dpiChanged = _chromeBuiltForDpi != DeviceDpi;
+        _chromeBuiltForDpi = DeviceDpi;
 
-        _allHdrBar.Height = S(42);
-        _allHdrToggle.Location = new Point(S(16), S(11));
-        _allHdrToggle.Size = new Size(S(38), S(20));
-        ReplaceOwnedFont(_allHdrLabel, ref _allHdrOwnedFont, new Font("Segoe UI", Math.Max(9f, 13f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
-        _allHdrLabel.Location = new Point(S(62), S(11));
-        ReplaceOwnedFont(_dropHintLabel, ref _dropHintOwnedFont, new Font("Segoe UI", Math.Max(9f, 11.2f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
-        _dropHintLabel.Text = Strings.DropHintShort;
-        int hintW = TextRenderer.MeasureText(_dropHintLabel.Text, _dropHintLabel.Font).Width;
-        _dropHintLabel.Location = new Point(Math.Max(S(210), Width - hintW - S(16)), S(13));
+        _headerPanel.SuspendLayout();
+        _allHdrBar.SuspendLayout();
+        try
+        {
+            _headerPanel.Height = S(44);
+            if (dpiChanged || _titleOwnedFont == null)
+                ReplaceOwnedFont(_titleLabel, ref _titleOwnedFont, new Font("Segoe UI Semibold", Math.Max(9f, 13.5f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+            _titleLabel.Location = new Point(S(40), S(14));
+            _closeBtn.Size = new Size(S(32), S(28));
+            _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
 
-        _cardsPanel.Padding = new Padding(S(14), S(2), S(14), S(12));
+            _allHdrBar.Height = S(64);
+            _allHdrToggle.Location = new Point(S(16), S(10));
+            _allHdrToggle.Size = new Size(S(38), S(20));
+            if (dpiChanged || _allHdrOwnedFont == null)
+                ReplaceOwnedFont(_allHdrLabel, ref _allHdrOwnedFont, new Font("Segoe UI", Math.Max(9f, 13f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+            _allHdrLabel.Location = new Point(S(62), S(10));
+
+            if (dpiChanged || _identifyOwnedFont == null)
+                ReplaceOwnedFont(_identifyBtn, ref _identifyOwnedFont, new Font("Segoe UI", Math.Max(9f, 11.4f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+            if (dpiChanged || _hdrTestOwnedFont == null)
+                ReplaceOwnedFont(_hdrTestBtn, ref _hdrTestOwnedFont, new Font("Segoe UI", Math.Max(9f, 11.4f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+            _identifyBtn.SetScale(DpiScale);
+            _hdrTestBtn.SetScale(DpiScale);
+
+            bool testActive = _isHdrTestActive();
+            _identifyBtn.Text = Strings.IdentifyShort;
+            _hdrTestBtn.Text = testActive ? Strings.HdrTestActiveButton : Strings.HdrTestButton;
+            _hdrTestBtn.SetPrimary(testActive);
+
+            int idW = Math.Max(S(112), TextRenderer.MeasureText(_identifyBtn.Text, _identifyBtn.Font).Width + S(20));
+            int testW = Math.Max(S(118), TextRenderer.MeasureText(_hdrTestBtn.Text, _hdrTestBtn.Font).Width + S(20));
+            _hdrTestBtn.Size = new Size(testW, S(26));
+            _identifyBtn.Size = new Size(idW, S(26));
+            int rightEdge = Math.Max(Width, S(576)) - S(14);
+            _hdrTestBtn.Location = new Point(rightEdge - testW, S(8));
+            _identifyBtn.Location = new Point(_hdrTestBtn.Left - idW - S(8), S(8));
+
+            if (dpiChanged || _dropHintOwnedFont == null)
+                ReplaceOwnedFont(_dropHintLabel, ref _dropHintOwnedFont, new Font("Segoe UI", Math.Max(9f, 11.2f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel));
+            _dropHintLabel.Text = Strings.DropHintShort;
+            _dropHintLabel.Location = new Point(S(16), S(40));
+
+            _cardsPanel.Padding = new Padding(S(14), S(2), S(14), S(12));
+        }
+        finally
+        {
+            _headerPanel.ResumeLayout(false);
+            _allHdrBar.ResumeLayout(false);
+        }
     }
 
     private static void ReplaceOwnedFont(Control c, ref Font? ownedSlot, Font newFont)
@@ -324,6 +419,7 @@ internal sealed class MonitorsForm : Form
 
     public void RebuildCards()
     {
+        if (_rebuilding || IsDisposed || Disposing) return;
         _rebuilding = true;
         try
         {
@@ -341,55 +437,66 @@ internal sealed class MonitorsForm : Form
 
             DisposeOwnedPopups();
             _cardsPanel.SuspendLayout();
-            while (_cardsPanel.Controls.Count > 0)
+            try
             {
-                var c = _cardsPanel.Controls[0];
-                _cardsPanel.Controls.RemoveAt(0);
-                c.Dispose();
-            }
-            DisposeCardFonts();
-
-            // Shared DPI-scaled fonts for all cards (disposed together on next rebuild or form close)
-            var fName = TrackCardFont(13.5f, FontStyle.Regular, "Segoe UI Semibold");
-            var fWp = TrackCardFont(12.2f);
-            var fMeta = TrackCardFont(12f);
-            var fBtnPrimary = TrackCardFont(12f, FontStyle.Bold);
-            var fBtnNormal = TrackCardFont(12f, FontStyle.Regular);
-            var fPill = TrackCardFont(11.8f);
-            var fBadgeHdr = TrackCardFont(11.2f, FontStyle.Bold);
-            var fBadgeSdr = TrackCardFont(11.2f, FontStyle.Regular);
-
-            int formW = S(564);
-            int cardW = formW - S(28);
-            int cardH = S(128);
-            int cardGap = S(10);
-
-            var nameCounts = monitors.GroupBy(m => m.FriendlyName, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-            var nameIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var mon in monitors)
-            {
-                string title = mon.FriendlyName;
-                if (nameCounts.TryGetValue(mon.FriendlyName, out int cnt) && cnt > 1)
+                while (_cardsPanel.Controls.Count > 0)
                 {
-                    nameIdx.TryGetValue(mon.FriendlyName, out int idx);
-                    idx++;
-                    nameIdx[mon.FriendlyName] = idx;
-                    title = $"{mon.FriendlyName} #{idx}";
+                    var c = _cardsPanel.Controls[0];
+                    _cardsPanel.Controls.RemoveAt(0);
+                    c.Dispose();
                 }
+                DisposeCardFonts();
 
-                bool isActive = activePaths.Contains(mon.TargetPath);
-                cfg.PerMonitor.TryGetValue(mon.TargetPath, out var mc);
-                bool hasCustom = mc != null && !string.IsNullOrWhiteSpace(mc.ImagePath) && File.Exists(mc.ImagePath);
+                int formW = S(576);
+                int cardH = S(164);
+                int cardGap = S(10);
+                int contentH = _headerPanel.Height + _allHdrBar.Height + S(14) + monitors.Count * (cardH + cardGap);
+                var wa = IsHandleCreated ? Screen.FromControl(this).WorkingArea : Screen.FromPoint(Cursor.Position).WorkingArea;
+                int maxH = Math.Min(S(720), wa.Height - S(64));
+                int scrollReserve = contentH > maxH ? (SystemInformation.VerticalScrollBarWidth + S(4)) : 0;
+                int cardW = formW - S(28) - scrollReserve;
 
-                var card = new RoundedCardPanel(isActive, S(8))
+                var nameCounts = monitors.GroupBy(m => m.FriendlyName, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+                var nameIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+                for (int monIndex = 0; monIndex < monitors.Count; monIndex++)
                 {
-                    Width = cardW,
-                    Height = cardH,
-                    BackColor = BgColor,
-                    Margin = new Padding(0, 0, 0, cardGap)
-                };
+                    var mon = monitors[monIndex];
+                    // Per-card DPI-scaled fonts so WinForms PerMonitorV2 parent-DPI handoff on one card
+                    // can never dispose a Font instance shared with subsequent cards.
+                    var fName = TrackCardFont(13.5f, FontStyle.Regular, "Segoe UI Semibold");
+                    var fWp = TrackCardFont(12.2f);
+                    var fMeta = TrackCardFont(12f);
+                    var fBtnPrimary = TrackCardFont(12f, FontStyle.Bold);
+                    var fBtnNormal = TrackCardFont(12f, FontStyle.Regular);
+                    var fPill = TrackCardFont(11.6f);
+                    var fBadgeHdr = TrackCardFont(11.2f, FontStyle.Bold);
+                    var fBadgeSdr = TrackCardFont(11.2f, FontStyle.Regular);
+
+                    string title = $"#{monIndex + 1}  {mon.FriendlyName}";
+                    if (nameCounts.TryGetValue(mon.FriendlyName, out int cnt) && cnt > 1)
+                    {
+                        nameIdx.TryGetValue(mon.FriendlyName, out int idx);
+                        idx++;
+                        nameIdx[mon.FriendlyName] = idx;
+                        title = $"#{monIndex + 1}  {mon.FriendlyName} ({idx})";
+                    }
+
+                    bool isActive = activePaths.Contains(mon.TargetPath);
+                    cfg.PerMonitor.TryGetValue(mon.TargetPath, out var mc);
+                    bool hasCustom = mc != null && !string.IsNullOrWhiteSpace(mc.ImagePath) && File.Exists(mc.ImagePath);
+
+                    var card = new RoundedCardPanel(isActive, S(8))
+                    {
+                        Width = cardW,
+                        Height = cardH,
+                        BackColor = BgColor,
+                        Margin = new Padding(0, 0, 0, cardGap)
+                    };
+                    // Parent card BEFORE populating children so card immediately inherits _cardsPanel.DeviceDpi
+                    card.SuspendLayout();
+                    _cardsPanel.Controls.Add(card);
 
                 var capturedMon = mon;
                 var capturedAll = monitors;
@@ -405,7 +512,7 @@ internal sealed class MonitorsForm : Form
                 {
                     if (_rebuilding) return;
                     _onToggleMonitor(capturedMon, capturedAll);
-                    RebuildCards();
+                    ScheduleRebuildCards();
                 };
                 card.Controls.Add(toggle);
 
@@ -447,7 +554,7 @@ internal sealed class MonitorsForm : Form
                 thumbBox.Click += (_, _) =>
                 {
                     _onPickWallpaper(capturedMon, capturedAll);
-                    RebuildCards();
+                    ScheduleRebuildCards();
                 };
                 card.Controls.Add(thumbBox);
 
@@ -470,7 +577,7 @@ internal sealed class MonitorsForm : Form
                 btnReset.Click += (_, _) =>
                 {
                     _onResetCustomWallpaper(capturedMon);
-                    RebuildCards();
+                    ScheduleRebuildCards();
                 };
                 card.Controls.Add(btnReset);
 
@@ -482,7 +589,7 @@ internal sealed class MonitorsForm : Form
                 btnPick.Click += (_, _) =>
                 {
                     _onPickWallpaper(capturedMon, capturedAll);
-                    RebuildCards();
+                    ScheduleRebuildCards();
                 };
                 card.Controls.Add(btnPick);
 
@@ -499,6 +606,7 @@ internal sealed class MonitorsForm : Form
                 card.Controls.Add(wpLabel);
 
                 // Row 3: Per-monitor Gloam + Scale pill selectors
+                int col2X = cardW / 2 + S(6);
                 var lblGamma = new Label
                 {
                     Text = "Gloam:",
@@ -518,19 +626,19 @@ internal sealed class MonitorsForm : Form
                     _ => $"{Strings.GlobalShort} ({cfg.GammaCompensation})"
                 };
                 int gammaLeft = S(14) + TextRenderer.MeasureText("Gloam:", lblGamma.Font).Width + S(4);
-                var selGamma = new DarkSelectPill(gammaDisplay, isGloamAccent: !string.IsNullOrWhiteSpace(mc?.GammaCompensation), DpiScale, fPill)
+                var selGamma = new DarkSelectPill(gammaDisplay, !string.IsNullOrWhiteSpace(mc?.GammaCompensation) ? PillAccent.Gloam : PillAccent.None, DpiScale, fPill)
                 {
                     Location = new Point(gammaLeft, S(90)),
-                    Size = new Size(S(158), S(27))
+                    Size = new Size(Math.Max(S(120), col2X - gammaLeft - S(12)), S(27))
                 };
                 selGamma.Click += (_, _) =>
                 {
                     var pop = CreateSelectorPopup(GlowTheme.Gloam, new (string label, bool selected, Action onClick)[]
                     {
-                        ($"{Strings.GlobalShort} ({cfg.GammaCompensation})", string.IsNullOrWhiteSpace(mc?.GammaCompensation), () => { _onSetGammaOverride(capturedMon, null); RebuildCards(); }),
-                        (Strings.GammaOffShort, string.Equals(mc?.GammaCompensation, "Off", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Off"); RebuildCards(); }),
-                        ("Gamma 2.2", string.Equals(mc?.GammaCompensation, "Gamma22", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Gamma22"); RebuildCards(); }),
-                        ("Gamma 2.4", string.Equals(mc?.GammaCompensation, "Gamma24", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Gamma24"); RebuildCards(); })
+                        ($"{Strings.GlobalShort} ({cfg.GammaCompensation})", string.IsNullOrWhiteSpace(mc?.GammaCompensation), () => { _onSetGammaOverride(capturedMon, null); ScheduleRebuildCards(); }),
+                        (Strings.GammaOffShort, string.Equals(mc?.GammaCompensation, "Off", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Off"); ScheduleRebuildCards(); }),
+                        ("Gamma 2.2", string.Equals(mc?.GammaCompensation, "Gamma22", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Gamma22"); ScheduleRebuildCards(); }),
+                        ("Gamma 2.4", string.Equals(mc?.GammaCompensation, "Gamma24", StringComparison.OrdinalIgnoreCase), () => { _onSetGammaOverride(capturedMon, "Gamma24"); ScheduleRebuildCards(); })
                     });
                     pop.Show(selGamma, new Point(0, selGamma.Height + 2));
                 };
@@ -544,7 +652,7 @@ internal sealed class MonitorsForm : Form
                     Font = fMeta,
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(selGamma.Right + S(16), S(95))
+                    Location = new Point(col2X, S(95))
                 };
                 card.Controls.Add(lblScale);
 
@@ -556,42 +664,134 @@ internal sealed class MonitorsForm : Form
                     _ => $"{Strings.GlobalShort} ({cfg.ScaleMode})"
                 };
                 int scaleLeft = lblScale.Left + TextRenderer.MeasureText(scaleLblTxt, lblScale.Font).Width + S(4);
-                var selScale = new DarkSelectPill(scaleDisplay, isGloamAccent: false, DpiScale, fPill)
+                var selScale = new DarkSelectPill(scaleDisplay, !string.IsNullOrWhiteSpace(mc?.ScaleMode) ? PillAccent.Cyan : PillAccent.None, DpiScale, fPill)
                 {
                     Location = new Point(scaleLeft, S(90)),
-                    Size = new Size(Math.Max(S(116), cardW - scaleLeft - S(14)), S(27))
+                    Size = new Size(Math.Max(S(110), cardW - scaleLeft - S(14)), S(27))
                 };
                 selScale.Click += (_, _) =>
                 {
                     var pop = CreateSelectorPopup(GlowTheme.Scale, new (string label, bool selected, Action onClick)[]
                     {
-                        ($"{Strings.GlobalShort} ({cfg.ScaleMode})", string.IsNullOrWhiteSpace(mc?.ScaleMode), () => { _onSetScaleOverride(capturedMon, null); RebuildCards(); }),
-                        ("Fill", string.Equals(mc?.ScaleMode, "Fill", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fill"); RebuildCards(); }),
-                        ("Fit", string.Equals(mc?.ScaleMode, "Fit", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fit"); RebuildCards(); }),
-                        ("Stretch", string.Equals(mc?.ScaleMode, "Stretch", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Stretch"); RebuildCards(); })
+                        ($"{Strings.GlobalShort} ({cfg.ScaleMode})", string.IsNullOrWhiteSpace(mc?.ScaleMode), () => { _onSetScaleOverride(capturedMon, null); ScheduleRebuildCards(); }),
+                        ("Fill", string.Equals(mc?.ScaleMode, "Fill", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fill"); ScheduleRebuildCards(); }),
+                        ("Fit", string.Equals(mc?.ScaleMode, "Fit", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Fit"); ScheduleRebuildCards(); }),
+                        ("Stretch", string.Equals(mc?.ScaleMode, "Stretch", StringComparison.OrdinalIgnoreCase), () => { _onSetScaleOverride(capturedMon, "Stretch"); ScheduleRebuildCards(); })
                     });
                     pop.Show(selScale, new Point(0, selScale.Height + 2));
                 };
                 card.Controls.Add(selScale);
 
-                // Drag & Drop HDR/SDR files directly onto any part of the monitor card
+                // Row 4: Per-monitor Exposure + Peak Nits Cap ("Global / Custom") pill selectors
+                string expLblTxt = $"{Strings.ExposureShort}:";
+                var lblExp = new Label
+                {
+                    Text = expLblTxt,
+                    AutoSize = true,
+                    Font = fMeta,
+                    ForeColor = MutedColor,
+                    BackColor = System.Drawing.Color.Transparent,
+                    Location = new Point(S(14), S(130))
+                };
+                card.Controls.Add(lblExp);
+
+                int globalExpPct = (int)MathF.Round(cfg.Exposure * 100f);
+                bool hasCustomExp = mc?.Exposure.HasValue == true;
+                string expDisplay = hasCustomExp
+                    ? $"{Strings.CustomShort}: {(int)MathF.Round(mc!.Exposure!.Value * 100f)}%"
+                    : $"{Strings.GlobalShort} ({globalExpPct}%)";
+                int expLeft = S(14) + TextRenderer.MeasureText(expLblTxt, lblExp.Font).Width + S(4);
+                var selExp = new DarkSelectPill(expDisplay, hasCustomExp ? PillAccent.Cyan : PillAccent.None, DpiScale, fPill)
+                {
+                    Location = new Point(expLeft, S(125)),
+                    Size = new Size(Math.Max(S(110), col2X - expLeft - S(12)), S(27))
+                };
+                selExp.Click += (_, _) =>
+                {
+                    var expPresets = new[] { 0.25f, 0.40f, 0.55f, 0.70f, 0.85f, 1.00f, 1.20f, 1.40f };
+                    var opts = new List<(string, bool, Action)>
+                    {
+                        ($"{Strings.GlobalShort} ({globalExpPct}%)", !hasCustomExp, () => { _onSetExposureOverride(capturedMon, null); ScheduleRebuildCards(); })
+                    };
+                    foreach (float v in expPresets)
+                    {
+                        float capturedV = v;
+                        bool isSel = hasCustomExp && MathF.Abs(mc!.Exposure!.Value - v) < 0.02f;
+                        opts.Add(($"{Strings.CustomShort}: {(int)MathF.Round(v * 100f)}%", isSel, () => { _onSetExposureOverride(capturedMon, capturedV); ScheduleRebuildCards(); }));
+                    }
+                    var pop = CreateSelectorPopup(GlowTheme.Brightness, opts.ToArray());
+                    pop.Show(selExp, new Point(0, selExp.Height + 2));
+                };
+                card.Controls.Add(selExp);
+
+                string capLblTxt = $"{Strings.PeakCapShort}:";
+                var lblCap = new Label
+                {
+                    Text = capLblTxt,
+                    AutoSize = true,
+                    Font = fMeta,
+                    ForeColor = MutedColor,
+                    BackColor = System.Drawing.Color.Transparent,
+                    Location = new Point(col2X, S(130))
+                };
+                card.Controls.Add(lblCap);
+
+                string globalCapStr = cfg.PeakNitsCap > 1f ? $"{cfg.PeakNitsCap:F0} {Strings.NitsUnit}" : Strings.UnlimitedShort;
+                bool hasCustomCap = mc?.PeakNitsCap.HasValue == true;
+                string capDisplay = hasCustomCap
+                    ? $"{Strings.CustomShort}: {(mc!.PeakNitsCap!.Value > 1f ? $"{mc.PeakNitsCap.Value:F0} {Strings.NitsUnit}" : Strings.UnlimitedShort)}"
+                    : $"{Strings.GlobalShort} ({globalCapStr})";
+                int capLeft = lblCap.Left + TextRenderer.MeasureText(capLblTxt, lblCap.Font).Width + S(4);
+                var selCap = new DarkSelectPill(capDisplay, hasCustomCap ? PillAccent.Cyan : PillAccent.None, DpiScale, fPill)
+                {
+                    Location = new Point(capLeft, S(125)),
+                    Size = new Size(Math.Max(S(110), cardW - capLeft - S(14)), S(27))
+                };
+                selCap.Click += (_, _) =>
+                {
+                    var capPresets = new[] { 0f, 1000f, 600f, 400f, 250f, 150f };
+                    var opts = new List<(string, bool, Action)>
+                    {
+                        ($"{Strings.GlobalShort} ({globalCapStr})", !hasCustomCap, () => { _onSetPeakCapOverride(capturedMon, null); ScheduleRebuildCards(); })
+                    };
+                    foreach (float capVal in capPresets)
+                    {
+                        float capturedCap = capVal;
+                        bool isSel = hasCustomCap && MathF.Abs(mc!.PeakNitsCap!.Value - capVal) < 5f;
+                        string lbl = capVal <= 1f ? $"{Strings.CustomShort}: {Strings.UnlimitedShort}" : $"{Strings.CustomShort}: {capVal:F0} {Strings.NitsUnit}";
+                        opts.Add((lbl, isSel, () => { _onSetPeakCapOverride(capturedMon, capturedCap); ScheduleRebuildCards(); }));
+                    }
+                    var pop = CreateSelectorPopup(GlowTheme.Brightness, opts.ToArray());
+                    pop.Show(selCap, new Point(0, selCap.Height + 2));
+                };
+                card.Controls.Add(selCap);
+
+                // Drag & Drop HDR/SDR files directly onto EVERY surface of the monitor card (including badges, buttons, pills)
                 AttachCardDragDrop(card, capturedMon, capturedAll);
-                foreach (Control child in new Control[] { thumbBox, wpLabel, nameLbl, lblGamma, lblScale })
+                foreach (Control child in card.Controls)
                     AttachCardDragDrop(child, capturedMon, capturedAll, card);
 
-                _cardsPanel.Controls.Add(card);
+                card.ResumeLayout(false);
             }
 
-            int contentH = _headerPanel.Height + _allHdrBar.Height + S(14) + monitors.Count * (cardH + cardGap);
-            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int maxH = Math.Min(S(680), wa.Height - S(64));
-            ClientSize = new Size(formW, Math.Clamp(contentH, S(188), maxH));
+            ClientSize = new Size(formW, Math.Clamp(contentH, S(220), maxH));
             _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
-            int hintW2 = TextRenderer.MeasureText(_dropHintLabel.Text, _dropHintLabel.Font).Width;
-            _dropHintLabel.Location = new Point(Math.Max(S(210), formW - hintW2 - S(16)), S(13));
+            _hdrTestBtn.Location = new Point(formW - S(14) - _hdrTestBtn.Width, S(8));
+            _identifyBtn.Location = new Point(_hdrTestBtn.Left - _identifyBtn.Width - S(8), S(8));
+            if (IsHandleCreated)
+            {
+                var curWa = Screen.FromControl(this).WorkingArea;
+                int cx = Math.Clamp(Left, curWa.Left, Math.Max(curWa.Left, curWa.Right - Width));
+                int cy = Math.Clamp(Top, curWa.Top, Math.Max(curWa.Top, curWa.Bottom - Height));
+                if (cx != Left || cy != Top)
+                    Location = new Point(cx, cy);
+            }
             _headerPanel.Invalidate();
-
-            _cardsPanel.ResumeLayout();
+            }
+            finally
+            {
+                _cardsPanel.ResumeLayout(true);
+            }
         }
         finally
         {
@@ -626,6 +826,8 @@ internal sealed class MonitorsForm : Form
             _titleOwnedFont?.Dispose(); _titleOwnedFont = null;
             _allHdrOwnedFont?.Dispose(); _allHdrOwnedFont = null;
             _dropHintOwnedFont?.Dispose(); _dropHintOwnedFont = null;
+            _identifyOwnedFont?.Dispose(); _identifyOwnedFont = null;
+            _hdrTestOwnedFont?.Dispose(); _hdrTestOwnedFont = null;
         }
         base.Dispose(disposing);
     }
@@ -666,7 +868,7 @@ internal sealed class MonitorsForm : Form
             if (path != null)
             {
                 _onDropWallpaper(mon, all, path);
-                RebuildCards();
+                ScheduleRebuildCards();
             }
         };
     }
@@ -749,10 +951,16 @@ internal sealed class MonitorsForm : Form
             using var path = BuildRoundRect(r, _radius);
             if (_bitmap != null && _active)
             {
-                var prevClip = g.Clip;
-                g.SetClip(path);
-                g.DrawImage(_bitmap, new Rectangle(0, 0, Width, Height));
-                g.Clip = prevClip;
+                var state = g.Save();
+                try
+                {
+                    g.SetClip(path);
+                    g.DrawImage(_bitmap, new Rectangle(0, 0, Width, Height));
+                }
+                finally
+                {
+                    g.Restore(state);
+                }
             }
             else
             {
@@ -832,8 +1040,8 @@ internal sealed class MonitorsForm : Form
 
     private sealed class DarkRoundedButton : Control
     {
-        private readonly bool _isPrimary;
-        private readonly float _scale;
+        private bool _isPrimary;
+        private float _scale;
         private bool _hovered;
         private bool _pressed;
 
@@ -848,6 +1056,16 @@ internal sealed class MonitorsForm : Form
             Cursor = Cursors.Hand;
         }
 
+        public void SetPrimary(bool primary)
+        {
+            if (_isPrimary != primary) { _isPrimary = primary; Invalidate(); }
+        }
+
+        public void SetScale(float scale)
+        {
+            if (MathF.Abs(_scale - scale) > 0.001f) { _scale = scale; Invalidate(); }
+        }
+
         protected override void OnEnabledChanged(EventArgs e)
         {
             Cursor = Enabled ? Cursors.Hand : Cursors.Default;
@@ -855,13 +1073,14 @@ internal sealed class MonitorsForm : Form
             base.OnEnabledChanged(e);
         }
 
-        protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { _hovered = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); } base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnMouseEnter(EventArgs e) { _hovered = true; if (!IsDisposed) Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hovered = false; _pressed = false; if (!IsDisposed) Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; if (!IsDisposed) Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; if (!IsDisposed) Invalidate(); base.OnMouseUp(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (IsDisposed || Width <= 2 || Height <= 2) return;
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
@@ -897,16 +1116,18 @@ internal sealed class MonitorsForm : Form
         }
     }
 
+    private enum PillAccent { None, Gloam, Cyan }
+
     private sealed class DarkSelectPill : Control
     {
-        private readonly bool _isGloamAccent;
+        private readonly PillAccent _accent;
         private readonly float _scale;
         private bool _hovered;
 
-        public DarkSelectPill(string text, bool isGloamAccent, float scale, Font font)
+        public DarkSelectPill(string text, PillAccent accent, float scale, Font font)
         {
             Text = text;
-            _isGloamAccent = isGloamAccent;
+            _accent = accent;
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
@@ -927,9 +1148,12 @@ internal sealed class MonitorsForm : Form
             using var path = BuildRoundRect(r, rad);
 
             var fillCol = _hovered ? BtnHover : System.Drawing.Color.FromArgb(33, 39, 56);
-            var borderCol = _isGloamAccent
-                ? System.Drawing.Color.FromArgb(148, 58, 70)
-                : (_hovered ? System.Drawing.Color.FromArgb(72, 86, 122) : CardBorder);
+            var borderCol = _accent switch
+            {
+                PillAccent.Gloam => System.Drawing.Color.FromArgb(148, 58, 70),
+                PillAccent.Cyan => System.Drawing.Color.FromArgb(46, 134, 174),
+                _ => _hovered ? System.Drawing.Color.FromArgb(72, 86, 122) : CardBorder
+            };
 
             using (var fill = new SolidBrush(fillCol)) g.FillPath(fill, path);
             using (var pen = new Pen(borderCol, 1f)) g.DrawPath(pen, path);
@@ -943,7 +1167,13 @@ internal sealed class MonitorsForm : Form
             int cx = Width - (int)MathF.Round(11f * _scale);
             int cy = Height / 2 - (int)MathF.Round(1f * _scale);
             int sz = Math.Max(3, (int)MathF.Round(3.5f * _scale));
-            using var chevPen = new Pen(_isGloamAccent ? AccentGloam : MutedColor, Math.Max(1.4f, 1.5f * _scale))
+            var chevColor = _accent switch
+            {
+                PillAccent.Gloam => AccentGloam,
+                PillAccent.Cyan => AccentCyan,
+                _ => MutedColor
+            };
+            using var chevPen = new Pen(chevColor, Math.Max(1.4f, 1.5f * _scale))
             {
                 StartCap = LineCap.Round,
                 EndCap = LineCap.Round,

@@ -20,25 +20,37 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Run Unit Tests
+        run: dotnet test tests/HdrJxrWallpaper.Tests/HdrJxrWallpaper.Tests.csproj -c Release --verbosity normal
+
       - name: Publish Standalone x64 (self-contained)
         run: >
-          dotnet publish -c Release -r win-x64 --self-contained true
+          dotnet publish HdrJxrWallpaper.csproj -c Release -r win-x64 --self-contained true
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
           -p:EnableCompressionInSingleFile=true
           -p:DebugType=none
-          -o dist/standalone
+          -o dist/standalone-x64
+
+      - name: Publish Standalone ARM64 (self-contained)
+        run: >
+          dotnet publish HdrJxrWallpaper.csproj -c Release -r win-arm64 --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o dist/standalone-arm64
 
       - name: Publish Lightweight x64 (requires .NET 8 Desktop Runtime)
         run: >
-          dotnet publish -c Release -r win-x64 --self-contained false
+          dotnet publish HdrJxrWallpaper.csproj -c Release -r win-x64 --self-contained false
           -p:PublishSingleFile=true
           -p:DebugType=none
           -o dist/net8-x64
 
       - name: Publish Lightweight ARM64 (requires .NET 8 Desktop Runtime)
         run: >
-          dotnet publish -c Release -r win-arm64 --self-contained false
+          dotnet publish HdrJxrWallpaper.csproj -c Release -r win-arm64 --self-contained false
           -p:PublishSingleFile=true
           -p:DebugType=none
           -o dist/net8-arm64
@@ -47,7 +59,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/release | Out-Null
-          Copy-Item dist/standalone/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-x64-standalone.exe
+          Copy-Item dist/standalone-x64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-x64-standalone.exe
+          Copy-Item dist/standalone-arm64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-arm64-standalone.exe
           Copy-Item dist/net8-x64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-x64-net8.exe
           Copy-Item dist/net8-arm64/WindowsHdrWallpaper.exe dist/release/WindowsHdrWallpaper-win-arm64-net8.exe
           Get-ChildItem dist/release/*.exe | Sort-Object Name | ForEach-Object {

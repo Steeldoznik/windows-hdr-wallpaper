@@ -13,6 +13,7 @@ internal static class OpenExrDecoder
 {
     private const uint ExrMagic = 20000630;
     private const int MaxDimension = 16384;
+    private const long MaxTotalPixels = 100_000_000L; // 100 MP (~800 MB RGBA16F max, avoids 2 GB CLR single-object OOM)
     private const long MaxFileBytes = 512L * 1024 * 1024;
     private const int MaxUncompressedChunkBytes = 256 * 1024 * 1024;
 
@@ -69,6 +70,7 @@ internal static class OpenExrDecoder
         int xMin = 0, yMin = 0, xMax = -1, yMax = -1;
         bool hasDataWindow = false;
         ColorPrimaries primaries = ColorPrimaries.Bt709;
+        float whiteLuminanceScale = 1.0f;
 
         // Parse header attributes until empty attribute name (0x00)
         while (true)
@@ -90,6 +92,8 @@ internal static class OpenExrDecoder
                     string chName = ReadNullTerminatedAscii(br, 256);
                     if (chName.Length == 0) break;
                     int pixType = br.ReadInt32();
+                    if (pixType != PixelUint && pixType != PixelHalf && pixType != PixelFloat)
+                        throw new InvalidDataException($"Unsupported OpenEXR channel '{chName}' pixel type {pixType}.");
                     br.ReadByte(); // pLinear
                     br.ReadBytes(3); // reserved
                     int xSamp = br.ReadInt32();
@@ -127,6 +131,12 @@ internal static class OpenExrDecoder
                 _ = br.ReadSingle(); // wy
                 primaries = ClassifyChromaticities(rx, ry, gx, gy, bx, by);
             }
+            else if (attrName == "whiteLuminance" && attrType == "float" && attrSize >= 4)
+            {
+                float wl = br.ReadSingle();
+                if (float.IsFinite(wl) && wl >= 1.0f && wl <= 10000.0f)
+                    whiteLuminanceScale = wl / 80.0f;
+            }
 
             fs.Position = attrEnd;
         }
@@ -138,6 +148,8 @@ internal static class OpenExrDecoder
         long heightL = (long)yMax - yMin + 1;
         if (widthL <= 0 || heightL <= 0 || widthL > MaxDimension || heightL > MaxDimension)
             throw new InvalidDataException($"OpenEXR dimensions {widthL}x{heightL} exceed supported bounds (1..{MaxDimension}).");
+        if (widthL * heightL > MaxTotalPixels)
+            throw new InvalidDataException($"OpenEXR resolution {widthL}x{heightL} ({widthL * heightL / 1_000_000.0:F1} MP) exceeds the 100 MP safety limit.");
 
         int width = (int)widthL;
         int height = (int)heightL;
@@ -208,8 +220,6 @@ internal static class OpenExrDecoder
         checked { rgbaHalf = new ushort[width * height * 4]; }
         ushort halfOne = BitConverter.HalfToUInt16Bits((Half)1.0f);
 
-        float peakScRgb = 0f;
-
         for (int ci = 0; ci < chunkCount; ci++)
         {
             long chunkPos = (long)offsets[ci];
@@ -219,7 +229,7 @@ internal static class OpenExrDecoder
             fs.Position = chunkPos;
             int chunkY = br.ReadInt32();
             int packedSize = br.ReadInt32();
-            if (packedSize < 0 || fs.Position + packedSize > fs.Length)
+            if (packedSize < 0 || packedSize > MaxUncompressedChunkBytes || fs.Position + packedSize > fs.Length)
                 throw new InvalidDataException($"Invalid OpenEXR chunk size {packedSize} at y={chunkY}.");
 
             int yStart = chunkY - yMin;
@@ -233,6 +243,8 @@ internal static class OpenExrDecoder
                 throw new InvalidDataException($"OpenEXR chunk size {expectedRawBytes} exceeds safety limit.");
 
             byte[] packed = br.ReadBytes(packedSize);
+            if (packed.Length != packedSize)
+                throw new InvalidDataException($"Truncated OpenEXR chunk at y={chunkY} ({packed.Length} < {packedSize}).");
             byte[] raw;
 
             if (compression == CompNone || packedSize == expectedRawBytes)
@@ -279,8 +291,7 @@ internal static class OpenExrDecoder
                     int ptY = channels[yIdx].PixelType;
                     for (int x = 0; x < width; x++)
                     {
-                        float v = SanitizeFloat(ReadPixel(raw, offY, x, ptY));
-                        if (v > peakScRgb) peakScRgb = v;
+                        float v = SanitizeFloat(ReadPixel(raw, offY, x, ptY) * whiteLuminanceScale);
                         ushort hv = BitConverter.HalfToUInt16Bits((Half)v);
                         int dst = dstRow + x * 4;
                         rgbaHalf[dst] = hv;
@@ -300,11 +311,9 @@ internal static class OpenExrDecoder
 
                     for (int x = 0; x < width; x++)
                     {
-                        float r = SanitizeFloat(ReadPixel(raw, offR, x, ptR));
-                        float g = SanitizeFloat(ReadPixel(raw, offG, x, ptG));
-                        float b = SanitizeFloat(ReadPixel(raw, offB, x, ptB));
-                        float m = MathF.Max(r, MathF.Max(g, b));
-                        if (m > peakScRgb) peakScRgb = m;
+                        float r = SanitizeFloat(ReadPixel(raw, offR, x, ptR) * whiteLuminanceScale);
+                        float g = SanitizeFloat(ReadPixel(raw, offG, x, ptG) * whiteLuminanceScale);
+                        float b = SanitizeFloat(ReadPixel(raw, offB, x, ptB) * whiteLuminanceScale);
 
                         int dst = dstRow + x * 4;
                         rgbaHalf[dst] = BitConverter.HalfToUInt16Bits((Half)r);
@@ -316,8 +325,32 @@ internal static class OpenExrDecoder
             }
         }
 
-        float peakNits = Math.Clamp(peakScRgb * 80.0f, 80.0f, 10000.0f);
+        float peakNits = EstimatePeakNitsPercentile999(rgbaHalf, width, height);
         return new DecodedExr(width, height, rgbaHalf, primaries, peakNits, compName);
+    }
+
+    private static float EstimatePeakNitsPercentile999(ushort[] rgbaHalf, int width, int height)
+    {
+        int step = Math.Max(1, (int)Math.Sqrt((double)width * height / 8000.0));
+        var samples = new List<float>(8192);
+        for (int y = 0; y < height; y += step)
+        {
+            long rowBase = (long)y * width * 4;
+            for (int x = 0; x < width; x += step)
+            {
+                long idx = rowBase + (long)x * 4;
+                float r = (float)BitConverter.UInt16BitsToHalf(rgbaHalf[idx]);
+                float g = (float)BitConverter.UInt16BitsToHalf(rgbaHalf[idx + 1]);
+                float b = (float)BitConverter.UInt16BitsToHalf(rgbaHalf[idx + 2]);
+                if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b)) continue;
+                float m = MathF.Max(0f, MathF.Max(r, MathF.Max(g, b)));
+                samples.Add(m * 80.0f);
+            }
+        }
+        if (samples.Count == 0) return 80.0f;
+        samples.Sort();
+        int pIdx = Math.Clamp((int)(samples.Count * 0.999), 0, samples.Count - 1);
+        return Math.Clamp(samples[pIdx], 80.0f, 10000.0f);
     }
 
     private static float ReadPixel(byte[] raw, int channelStart, int x, int pixelType)
@@ -357,8 +390,11 @@ internal static class OpenExrDecoder
         return -1;
     }
 
-    private static ColorPrimaries ClassifyChromaticities(float rx, float ry, float gx, float gy, float bx, float by)
+    internal static ColorPrimaries ClassifyChromaticities(float rx, float ry, float gx, float gy, float bx, float by)
     {
+        // ACEScg (AP1 D60): R(0.713, 0.293) G(0.165, 0.830) B(0.128, 0.044)
+        if (MathF.Abs(rx - 0.713f) < 0.015f && MathF.Abs(gy - 0.830f) < 0.02f)
+            return ColorPrimaries.AcesCg;
         // BT.2020: R(0.708, 0.292) G(0.170, 0.797) B(0.131, 0.046)
         if (MathF.Abs(rx - 0.708f) < 0.015f && MathF.Abs(gy - 0.797f) < 0.02f)
             return ColorPrimaries.Bt2020;
@@ -392,6 +428,8 @@ internal static class OpenExrDecoder
             if (n <= 0) break;
             offset += n;
         }
+        if (offset != expectedSize)
+            throw new InvalidDataException($"Truncated OpenEXR zlib stream ({offset} < {expectedSize} bytes).");
         return output;
     }
 
@@ -421,6 +459,8 @@ internal static class OpenExrDecoder
                 dst += run;
             }
         }
+        if (dst != expectedSize)
+            throw new InvalidDataException($"Truncated OpenEXR RLE stream ({dst} < {expectedSize} bytes).");
         return output;
     }
 
@@ -532,7 +572,7 @@ internal static class OpenExrDecoder
     {
         public int Len;
         public int Lit;
-        public int[]? LongCodes;
+        public List<int>? LongCodes;
     }
 
     private static byte[] DecompressPiz(byte[] packed, List<ExrChannel> channels, int width, int numLines, int expectedRawBytes)
@@ -627,7 +667,7 @@ internal static class OpenExrDecoder
         return (ushort)Math.Max(0, n);
     }
 
-    private static void HufUncompress(byte[] compressed, int offset, int nCompressed, ushort[] raw, int nRaw)
+    internal static void HufUncompress(byte[] compressed, int offset, int nCompressed, ushort[] raw, int nRaw)
     {
         if (nCompressed == 0)
         {
@@ -650,8 +690,8 @@ internal static class OpenExrDecoder
         int end = offset + nCompressed;
 
         HufUnpackEncTable(compressed, ref ptr, end, im, iM, freq);
-        if (nBits > (long)(end - ptr) * 8L)
-            throw new InvalidDataException("PIZ Huffman bit count exceeds input.");
+        if (nBits < 0 || nBits > (long)(end - ptr) * 8L)
+            throw new InvalidDataException("PIZ Huffman bit count out of range.");
 
         HufCanonicalCodeTable(freq);
         var decTable = HufBuildDecTable(freq, im, iM);
@@ -702,14 +742,26 @@ internal static class OpenExrDecoder
         return (c >> lc) & ((1UL << nBits) - 1UL);
     }
 
-    private static void HufCanonicalCodeTable(ulong[] hcode)
+    internal static void HufCanonicalCodeTable(ulong[] hcode)
     {
         ulong[] n = new ulong[59];
         for (int i = 0; i < HufEncSize; i++)
         {
             int len = (int)hcode[i];
-            if (len > 58) throw new InvalidDataException("Invalid PIZ Huffman code length.");
+            if (len < 0 || len > 58) throw new InvalidDataException("Invalid PIZ Huffman code length.");
             n[len]++;
+        }
+
+        // Validate Kraft inequality: sum(n[i] * 2^(58-i)) <= 2^58
+        const ulong kraftLimit = 1UL << 58;
+        ulong kraftSum = 0;
+        for (int i = 1; i <= 58; i++)
+        {
+            if (n[i] == 0) continue;
+            ulong weight = 1UL << (58 - i);
+            if (n[i] > (kraftLimit - kraftSum) / weight)
+                throw new InvalidDataException("Invalid PIZ Huffman table (violates Kraft inequality).");
+            kraftSum += n[i] * weight;
         }
 
         ulong c = 0;
@@ -724,7 +776,12 @@ internal static class OpenExrDecoder
         {
             int l = (int)hcode[i];
             if (l > 0)
-                hcode[i] = (uint)l | (n[l]++ << 6);
+            {
+                ulong code = n[l]++;
+                if (code >= (1UL << l))
+                    throw new InvalidDataException("Invalid PIZ Huffman canonical code overflow.");
+                hcode[i] = (uint)l | (code << 6);
+            }
         }
     }
 
@@ -739,23 +796,32 @@ internal static class OpenExrDecoder
 
             if (l > HufDecBits)
             {
-                int idx = (int)(c >> (l - HufDecBits));
+                ulong idxU = c >> (l - HufDecBits);
+                if (idxU >= HufDecSize)
+                    throw new InvalidDataException("PIZ Huffman long code index out of range.");
+                int idx = (int)idxU;
                 if (table[idx].Len != 0)
                     throw new InvalidDataException("Invalid PIZ Huffman decoding table.");
-                var prev = table[idx].LongCodes;
-                int newLen = prev == null ? 1 : prev.Length + 1;
-                var next = new int[newLen];
-                if (prev != null) Array.Copy(prev, next, prev.Length);
-                next[newLen - 1] = i;
-                table[idx].LongCodes = next;
+                var longs = table[idx].LongCodes;
+                if (longs == null)
+                {
+                    longs = new List<int>(4);
+                    table[idx].LongCodes = longs;
+                }
+                longs.Add(i);
             }
             else
             {
                 int shift = HufDecBits - l;
-                int start = (int)(c << shift);
+                ulong startU = c << shift;
                 int count = 1 << shift;
+                if (startU + (ulong)count > HufDecSize)
+                    throw new InvalidDataException("PIZ Huffman short code index out of range.");
+                int start = (int)startU;
                 for (int j = 0; j < count; j++)
                 {
+                    if (table[start + j].Len != 0 || table[start + j].LongCodes != null)
+                        throw new InvalidDataException("Invalid PIZ Huffman decoding table (prefix collision).");
                     table[start + j].Len = l;
                     table[start + j].Lit = i;
                 }
@@ -825,20 +891,42 @@ internal static class OpenExrDecoder
                         throw new InvalidDataException("Invalid PIZ Huffman code.");
 
                     int found = -1;
-                    for (int j = 0; j < longs.Length; j++)
+                    for (int j = 0; j < longs.Count; j++)
                     {
                         int sym = longs[j];
                         int l = (int)(hcode[sym] & 63);
-                        while (lc < l && pos < endByte)
+                        ulong targetCode = hcode[sym] >> 6;
+
+                        // Fill buffer safely without ever overflowing 64-bit c (lc <= 56 -> lc + 8 <= 64)
+                        while (lc < l && lc <= 56 && pos < endByte)
                         {
                             c = (c << 8) | src[pos++];
                             lc += 8;
                         }
-                        if (lc >= l && ((c >> (lc - l)) & ((1UL << l) - 1UL)) == (hcode[sym] >> 6))
+
+                        if (lc >= l)
                         {
-                            lc -= l;
-                            found = sym;
-                            break;
+                            if (((c >> (lc - l)) & ((1UL << l) - 1UL)) == targetCode)
+                            {
+                                lc -= l;
+                                found = sym;
+                                break;
+                            }
+                        }
+                        else if (lc > 56 && l - lc <= 8 && pos < endByte)
+                        {
+                            // Exact peek across the 64-bit boundary (e.g. lc == 57, l == 58) without dropping MSB
+                            int need = l - lc;
+                            ulong hi = c & ((1UL << lc) - 1UL);
+                            ulong lo = (ulong)(src[pos] >> (8 - need));
+                            if (((hi << need) | lo) == targetCode)
+                            {
+                                int rem = 8 - need;
+                                c = (ulong)(src[pos++] & ((1 << rem) - 1));
+                                lc = rem;
+                                found = sym;
+                                break;
+                            }
                         }
                     }
                     if (found < 0)
@@ -852,6 +940,8 @@ internal static class OpenExrDecoder
         int trailingPad = (8 - nBits) & 7;
         c >>= trailingPad;
         lc -= trailingPad;
+        if (lc < 0)
+            throw new InvalidDataException("PIZ Huffman bitstream overrun.");
 
         while (lc > 0 && outIdx < nOut)
         {
@@ -867,6 +957,9 @@ internal static class OpenExrDecoder
                 throw new InvalidDataException("Truncated trailing PIZ Huffman code.");
             }
         }
+
+        if (outIdx != nOut)
+            throw new InvalidDataException($"PIZ Huffman decoded {outIdx} symbols, expected {nOut}.");
     }
 
     // 2D 16-bit Haar inverse wavelet transform (OpenEXR wdec14 / wdec16)
@@ -952,9 +1045,9 @@ internal static class OpenExrDecoder
         b = unchecked((ushort)(ai - hi));
     }
 
-    private static void Wdec16(ushort l, ushort h, out ushort a, out ushort b)
+    internal static void Wdec16(ushort l, ushort h, out ushort a, out ushort b)
     {
-        const int aOffset = 1 << 14;
+        const int aOffset = 1 << 15;
         const int modMask = (1 << 16) - 1;
         int m = l;
         int d = h;
