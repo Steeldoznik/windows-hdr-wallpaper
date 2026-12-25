@@ -6,7 +6,30 @@
 
 <p align="center">
   <strong>True 10-bit HDR desktop wallpapers for Windows 10 &amp; Windows 11 (22H2 / 23H2 / 24H2 / 25H2)</strong><br/>
-  Set different HDR wallpapers per monitor (JXR, HDR PNG PQ/HLG, AVIF, HEIC, JXL, Ultra HDR / ISO 21496-1 Gain Map JPEG, Radiance HDR, Float TIFF) with <strong>Gloam / MHC2 Gamma 2.2 compensation</strong>, <strong>OLED Peak Nits Cap</strong>, <strong>automatic Mica/Acrylic taskbar sync</strong>, and <strong>0% idle CPU/GPU (~24 MB RAM, low VRAM)</strong>.
+  Windows 10 &amp; Win 11 22H2-23H2 clip <code>.jxr</code> wallpapers to 8-bit SDR - and even Win 11 24H2+ ignores HDR PNG, Ultra HDR JPEG, AVIF, HEIC, Radiance HDR, and gets crushed by Gloam Gamma 2.2.<br/>
+  <strong>windows-hdr-wallpaper</strong> renders real 10-bit HDR10 PQ wallpapers per monitor at <strong>0% idle CPU/GPU (~24 MB RAM)</strong> with <strong>OLED Peak Nits Cap</strong>, <strong>Gloam / MHC2 compensation</strong>, and <strong>automatic Mica/Acrylic taskbar sync</strong>.
+</p>
+
+<p align="center">
+  <img src="assets/hdr_comparison.jpg" width="860" alt="Native Windows 8-bit clipped TranscodedWallpaper vs windows-hdr-wallpaper 10-bit HDR PQ" />
+</p>
+
+<p align="center">
+  <em>Left: Windows 10/11 22H2-23H2 native 8-bit SDR clipping on <code>.jxr</code> &nbsp;|&nbsp; Right: 10-bit HDR10 PQ highlight &amp; color preservation</em>
+</p>
+
+## Interface &amp; Live OLED Care
+
+<p align="center">
+  <img src="assets/monitors_setup.png" width="520" alt="Per-Monitor HDR Setup window showing independent HDR wallpapers, Gloam Gamma 2.2, and Fit OLED scaling" />
+</p>
+
+<p align="center">
+  <img src="assets/tray_menu.png" width="860" alt="Dark HDR system tray menu with live Brightness slider, OLED Peak Nits Cap, and Gloam compensation" />
+</p>
+
+<p align="center">
+  <img src="assets/brightness_demo.gif" width="680" alt="Zero-flicker live HDR exposure slider and OLED Peak Nits Cap dimming demo" />
 </p>
 
 ---
