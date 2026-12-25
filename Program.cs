@@ -30,6 +30,12 @@ internal sealed class AppConfig
     public string GammaCompensation { get; set; } = "Off";
     // "Auto", "ru", "en"
     public string Language { get; set; } = "Auto";
+    // Automatically set a BT.2390 SDR copy on target HDR monitors for taskbar Mica/Acrylic blur
+    public bool SyncTaskbarBackdrop { get; set; } = true;
+    // Folder slideshow settings (0 = Off)
+    public string SlideshowFolder { get; set; } = "";
+    public int SlideshowIntervalMinutes { get; set; } = 0;
+    public bool SlideshowShuffle { get; set; } = false;
 }
 
 internal sealed class MonitorTarget
@@ -215,6 +221,7 @@ internal static class Program
     }
 
     internal static string GetLogPath() => LogPath;
+    internal static string GetAppDataDir() => AppDataDir;
 }
 
 internal sealed class TrayWallpaperContext : ApplicationContext
@@ -444,20 +451,35 @@ float4 PSMain(VSOut i) : SV_Target {
         }
     }
 
+    private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jxr", ".wdp", ".hdp", ".png", ".avif", ".heic", ".heif", ".hif", ".jxl", ".hdr", ".jpg", ".jpeg", ".tif", ".tiff"
+    };
+
     private readonly AppConfig _config;
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _iconHandle;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _chooseFileItem;
+    private readonly ToolStripMenuItem _chooseFolderItem;
+    private readonly ToolStripMenuItem _slideshowMenu;
+    private readonly ToolStripMenuItem _brightnessMenu;
+    private readonly HdrBrightnessSliderControl _brightnessSlider;
+    private readonly ToolStripMenuItem _resetBrightnessItem;
     private readonly ToolStripMenuItem _monitorMenu;
     private readonly ToolStripMenuItem _gammaMenu;
     private readonly ToolStripMenuItem _languageMenu;
+    private readonly ToolStripMenuItem _syncBackdropItem;
     private readonly ToolStripMenuItem _reattachItem;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _openLogItem;
     private readonly ToolStripMenuItem _exitItem;
     private readonly EventWatcherWindow _eventWatcher;
     private readonly System.Windows.Forms.Timer _rebuildTimer;
+    private readonly System.Windows.Forms.Timer _watchdogTimer;
+    private readonly System.Windows.Forms.Timer _slideshowTimer;
+    private readonly Random _rng = new();
+    private bool _backdropToggle;
 
     private readonly Native.WndProcDelegate _wndProcDelegate;
     private readonly string _wndClassName = "HdrJxrWallpaperSurfaceClass";
@@ -500,15 +522,76 @@ float4 PSMain(VSOut i) : SV_Target {
         _eventWatcher = new EventWatcherWindow(ScheduleRebuildOnUiThread);
         SystemEvents.DisplaySettingsChanged += OnSystemEvent;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+
+        // Lightweight 15s WorkerW health watchdog (0% CPU: 3 handle checks only, heals if Explorer/sleep detached WorkerW)
+        _watchdogTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+        _watchdogTimer.Tick += (_, _) => CheckWorkerWHealth();
+        _watchdogTimer.Start();
+
+        _slideshowTimer = new System.Windows.Forms.Timer();
+        _slideshowTimer.Tick += (_, _) => AdvanceSlideshow();
 
         _iconHandle = LoadAppIcon();
         _statusItem = new ToolStripMenuItem(Strings.StatusInit) { Enabled = false };
         _monitorMenu = new ToolStripMenuItem(Strings.MonitorMenu);
         _gammaMenu = new ToolStripMenuItem(Strings.GammaMenu);
         _languageMenu = new ToolStripMenuItem(Strings.LanguageMenu);
+        _slideshowMenu = new ToolStripMenuItem(Strings.SlideshowMenu);
+        _brightnessMenu = new ToolStripMenuItem(Strings.BrightnessMenu);
+
         DarkHdrMenuRenderer.StyleDropDown(_monitorMenu.DropDown);
         DarkHdrMenuRenderer.StyleDropDown(_gammaMenu.DropDown, gloamRedTheme: true);
         DarkHdrMenuRenderer.StyleDropDown(_languageMenu.DropDown);
+        DarkHdrMenuRenderer.StyleDropDown(_slideshowMenu.DropDown);
+        DarkHdrMenuRenderer.StyleDropDown(_brightnessMenu.DropDown);
+
+        _brightnessSlider = new HdrBrightnessSliderControl(
+            _config.Exposure,
+            onLiveChange: exp =>
+            {
+                _config.Exposure = exp;
+                RerenderAllSurfacesInPlace();
+            },
+            onCommit: exp =>
+            {
+                _config.Exposure = exp;
+                Program.SaveConfig(_config);
+                SyncSdrBackdropIfEnabled();
+            });
+        var sliderHost = new ToolStripControlHost(_brightnessSlider)
+        {
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            AutoSize = false,
+            Size = _brightnessSlider.Size
+        };
+        _resetBrightnessItem = new ToolStripMenuItem(Strings.ResetBrightness);
+        _resetBrightnessItem.Click += (_, _) =>
+        {
+            _config.Exposure = 1.0f;
+            _brightnessSlider.ExposureValue = 1.0f;
+            Program.SaveConfig(_config);
+            RerenderAllSurfacesInPlace();
+            SyncSdrBackdropIfEnabled();
+        };
+        _brightnessMenu.DropDownItems.Add(sliderHost);
+        _brightnessMenu.DropDownItems.Add(new ToolStripSeparator());
+        _brightnessMenu.DropDownItems.Add(_resetBrightnessItem);
+
+        _syncBackdropItem = new ToolStripMenuItem(Strings.SyncBackdrop)
+        {
+            Checked = _config.SyncTaskbarBackdrop
+        };
+        _syncBackdropItem.Click += (_, _) =>
+        {
+            _config.SyncTaskbarBackdrop = !_config.SyncTaskbarBackdrop;
+            _syncBackdropItem.Checked = _config.SyncTaskbarBackdrop;
+            Program.SaveConfig(_config);
+            if (_config.SyncTaskbarBackdrop)
+                SyncSdrBackdropIfEnabled();
+        };
+
         _autostartItem = new ToolStripMenuItem(Strings.Autostart)
         {
             Checked = Program.IsAutostartEnabled()
@@ -523,8 +606,11 @@ float4 PSMain(VSOut i) : SV_Target {
         _chooseFileItem = new ToolStripMenuItem(Strings.ChooseFile);
         _chooseFileItem.Click += (_, _) => ChooseNewImage();
 
+        _chooseFolderItem = new ToolStripMenuItem(Strings.ChooseFolder);
+        _chooseFolderItem.Click += (_, _) => ChooseSlideshowFolder();
+
         _reattachItem = new ToolStripMenuItem(Strings.Reattach);
-        _reattachItem.Click += (_, _) => RebuildSurfaces();
+        _reattachItem.Click += (_, _) => RebuildSurfaces(syncBackdrop: true);
 
         _openLogItem = new ToolStripMenuItem(Strings.OpenLog);
         _openLogItem.Click += (_, _) =>
@@ -542,11 +628,16 @@ float4 PSMain(VSOut i) : SV_Target {
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_chooseFileItem);
+        menu.Items.Add(_chooseFolderItem);
+        menu.Items.Add(_slideshowMenu);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_brightnessMenu);
         menu.Items.Add(_monitorMenu);
         menu.Items.Add(_gammaMenu);
         menu.Items.Add(_languageMenu);
-        menu.Items.Add(_reattachItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_syncBackdropItem);
+        menu.Items.Add(_reattachItem);
         menu.Items.Add(_autostartItem);
         menu.Items.Add(_openLogItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -562,16 +653,20 @@ float4 PSMain(VSOut i) : SV_Target {
         _trayIcon.DoubleClick += (_, _) => ChooseNewImage();
 
         InitializeGraphics();
+        UpdateSlideshowTimer();
 
         if (!string.IsNullOrWhiteSpace(_config.ImagePath) && File.Exists(_config.ImagePath))
         {
             TryLoadImage(_config.ImagePath, interactive: false);
-            RebuildSurfaces();
+            RebuildSurfaces(syncBackdrop: true);
+        }
+        else if (!string.IsNullOrWhiteSpace(_config.SlideshowFolder) && Directory.Exists(_config.SlideshowFolder))
+        {
+            AdvanceSlideshow();
         }
         else
         {
             UpdateStatusText(Strings.NoFileSelected);
-            // On first launch with no configured image, open the file picker immediately so new users get instant feedback
             var firstRunTimer = new System.Windows.Forms.Timer { Interval = 150 };
             firstRunTimer.Tick += (_, _) =>
             {
@@ -593,6 +688,36 @@ float4 PSMain(VSOut i) : SV_Target {
     {
         if (e.Mode == PowerModes.Resume)
             _eventWatcher.PostRebuild();
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect)
+            _eventWatcher.PostRebuild();
+    }
+
+    private void CheckWorkerWHealth()
+    {
+        if (_loadedImage == null || _surfaces.Count == 0) return;
+        IntPtr workerW = FindExistingWorkerW();
+        if (workerW == IntPtr.Zero)
+        {
+            Program.Log("Watchdog: WorkerW missing, rebuilding...");
+            RebuildSurfaces(syncBackdrop: false);
+            return;
+        }
+        foreach (var s in _surfaces)
+        {
+            if (s.Hwnd == IntPtr.Zero
+                || !Native.IsWindow(s.Hwnd)
+                || !Native.IsWindowVisible(s.Hwnd)
+                || Native.GetParent(s.Hwnd) != workerW)
+            {
+                Program.Log($"Watchdog: surface on {s.Monitor.FriendlyName} drifted/detached, healing...");
+                RebuildSurfaces(syncBackdrop: false);
+                return;
+            }
+        }
     }
 
     private void ScheduleRebuildOnUiThread()
@@ -713,7 +838,25 @@ float4 PSMain(VSOut i) : SV_Target {
         UpdateActiveStatus();
     }
 
-    private void RebuildSurfaces(bool allowDeviceResetRetry = true)
+    private void SyncSdrBackdropIfEnabled()
+    {
+        if (!_config.SyncTaskbarBackdrop || _loadedImage == null || _d3dDevice == null || _d3dContext == null || _sampler == null || _surfaces.Count == 0)
+            return;
+
+        try
+        {
+            _backdropToggle = !_backdropToggle;
+            string pngPath = Path.Combine(Program.GetAppDataDir(), _backdropToggle ? "backdrop_sdr_a.png" : "backdrop_sdr_b.png");
+            var mons = _surfaces.Select(s => s.Monitor).ToList();
+            SdrBackdropSync.SyncForMonitors(_d3dDevice, _d3dContext, _sampler, _loadedImage, _config.Exposure, mons, pngPath);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"SDR backdrop sync warning: {ex.Message}");
+        }
+    }
+
+    private void RebuildSurfaces(bool allowDeviceResetRetry = true, bool syncBackdrop = false)
     {
         foreach (var s in _surfaces) s.Dispose();
         _surfaces.Clear();
@@ -780,13 +923,16 @@ float4 PSMain(VSOut i) : SV_Target {
             InitializeGraphics();
             if (!string.IsNullOrWhiteSpace(_config.ImagePath))
                 TryLoadImage(_config.ImagePath, interactive: false);
-            RebuildSurfaces(allowDeviceResetRetry: false);
+            RebuildSurfaces(allowDeviceResetRetry: false, syncBackdrop: syncBackdrop);
             return;
         }
 
         var commitRes = _dcompDevice.Commit();
         if (commitRes.Failure)
             Program.Log($"DComp Commit failed: 0x{commitRes.Code:X}");
+
+        if (syncBackdrop)
+            SyncSdrBackdropIfEnabled();
 
         UpdateActiveStatus();
         TrimMemory();
@@ -952,17 +1098,107 @@ float4 PSMain(VSOut i) : SV_Target {
             {
                 _config.ImagePath = dlg.FileName;
                 Program.SaveConfig(_config);
-                RebuildSurfaces();
+                RebuildSurfaces(syncBackdrop: true);
             }
+        }
+    }
+
+    private List<string> GetSlideshowImages()
+    {
+        if (string.IsNullOrWhiteSpace(_config.SlideshowFolder) || !Directory.Exists(_config.SlideshowFolder))
+            return new List<string>();
+
+        try
+        {
+            return Directory.EnumerateFiles(_config.SlideshowFolder)
+                .Where(f => SupportedExtensions.Contains(Path.GetExtension(f)))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    private void ChooseSlideshowFolder()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = Strings.FolderDialogTitle,
+            UseDescriptionForTitle = true,
+            InitialDirectory = !string.IsNullOrWhiteSpace(_config.SlideshowFolder) && Directory.Exists(_config.SlideshowFolder)
+                ? _config.SlideshowFolder
+                : Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+        };
+        if (dlg.ShowDialog() == DialogResult.OK && Directory.Exists(dlg.SelectedPath))
+        {
+            _config.SlideshowFolder = dlg.SelectedPath;
+            var imgs = GetSlideshowImages();
+            if (imgs.Count == 0)
+            {
+                MessageBox.Show(Strings.NoImagesInFolder, "HDR Wallpaper", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (_config.SlideshowIntervalMinutes <= 0)
+                _config.SlideshowIntervalMinutes = 15;
+            Program.SaveConfig(_config);
+            UpdateSlideshowTimer();
+            AdvanceSlideshow();
+        }
+    }
+
+    private void UpdateSlideshowTimer()
+    {
+        _slideshowTimer.Stop();
+        if (_config.SlideshowIntervalMinutes > 0 && !string.IsNullOrWhiteSpace(_config.SlideshowFolder))
+        {
+            _slideshowTimer.Interval = Math.Max(1, _config.SlideshowIntervalMinutes) * 60 * 1000;
+            _slideshowTimer.Start();
+        }
+    }
+
+    private void AdvanceSlideshow()
+    {
+        var imgs = GetSlideshowImages();
+        if (imgs.Count == 0) return;
+
+        int curIdx = imgs.FindIndex(f => f.Equals(_config.ImagePath, StringComparison.OrdinalIgnoreCase));
+        for (int attempt = 0; attempt < imgs.Count; attempt++)
+        {
+            int nextIdx;
+            if (_config.SlideshowShuffle && imgs.Count > 1)
+            {
+                do { nextIdx = _rng.Next(imgs.Count); } while (nextIdx == curIdx);
+            }
+            else
+            {
+                nextIdx = (curIdx + 1 + attempt) % imgs.Count;
+            }
+
+            string candidate = imgs[nextIdx];
+            if (TryLoadImage(candidate, interactive: false))
+            {
+                _config.ImagePath = candidate;
+                Program.SaveConfig(_config);
+                RebuildSurfaces(syncBackdrop: true);
+                return;
+            }
+            curIdx = nextIdx;
         }
     }
 
     private void ApplyLocalizedMenuLabels()
     {
         _chooseFileItem.Text = Strings.ChooseFile;
+        _chooseFolderItem.Text = Strings.ChooseFolder;
+        _slideshowMenu.Text = Strings.SlideshowMenu;
+        _brightnessMenu.Text = $"{Strings.BrightnessMenu} ({(int)MathF.Round(_config.Exposure * 100f)}%)";
+        _resetBrightnessItem.Text = Strings.ResetBrightness;
         _monitorMenu.Text = Strings.MonitorMenu;
         _gammaMenu.Text = Strings.GammaMenu;
         _languageMenu.Text = Strings.LanguageMenu;
+        _syncBackdropItem.Text = Strings.SyncBackdrop;
         _reattachItem.Text = Strings.Reattach;
         _autostartItem.Text = Strings.Autostart;
         _openLogItem.Text = Strings.OpenLog;
@@ -973,8 +1209,36 @@ float4 PSMain(VSOut i) : SV_Target {
     private void RefreshMenuState()
     {
         ApplyLocalizedMenuLabels();
+        _brightnessSlider.ExposureValue = _config.Exposure;
+        _brightnessSlider.Invalidate();
+        _syncBackdropItem.Checked = _config.SyncTaskbarBackdrop;
         _autostartItem.Checked = Program.IsAutostartEnabled();
 
+        // Slideshow submenu
+        _slideshowMenu.DropDownItems.Clear();
+        var imgs = GetSlideshowImages();
+        var nextItem = new ToolStripMenuItem(imgs.Count > 0 ? $"{Strings.NextWallpaper} ({imgs.Count})" : Strings.NextWallpaper)
+        {
+            Enabled = imgs.Count > 1
+        };
+        nextItem.Click += (_, _) => AdvanceSlideshow();
+        _slideshowMenu.DropDownItems.Add(nextItem);
+        _slideshowMenu.DropDownItems.Add(new ToolStripSeparator());
+        AddSlideshowInterval(Strings.SlideshowOff, 0);
+        AddSlideshowInterval(Strings.Every5Min, 5);
+        AddSlideshowInterval(Strings.Every15Min, 15);
+        AddSlideshowInterval(Strings.Every30Min, 30);
+        AddSlideshowInterval(Strings.Every60Min, 60);
+        _slideshowMenu.DropDownItems.Add(new ToolStripSeparator());
+        var shuffleItem = new ToolStripMenuItem(Strings.Shuffle) { Checked = _config.SlideshowShuffle };
+        shuffleItem.Click += (_, _) =>
+        {
+            _config.SlideshowShuffle = !_config.SlideshowShuffle;
+            Program.SaveConfig(_config);
+        };
+        _slideshowMenu.DropDownItems.Add(shuffleItem);
+
+        // Monitor submenu
         _monitorMenu.DropDownItems.Clear();
         var monitors = QueryMonitors();
         foreach (var mon in monitors)
@@ -990,7 +1254,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 _config.AllHdr = false;
                 _config.MonitorFilter = targetName;
                 Program.SaveConfig(_config);
-                RebuildSurfaces();
+                RebuildSurfaces(syncBackdrop: true);
             };
             _monitorMenu.DropDownItems.Add(item);
         }
@@ -1004,7 +1268,7 @@ float4 PSMain(VSOut i) : SV_Target {
         {
             _config.AllHdr = true;
             Program.SaveConfig(_config);
-            RebuildSurfaces();
+            RebuildSurfaces(syncBackdrop: true);
         };
         _monitorMenu.DropDownItems.Add(allItem);
 
@@ -1017,6 +1281,23 @@ float4 PSMain(VSOut i) : SV_Target {
         AddLanguageOption(Strings.LanguageAuto, "Auto");
         AddLanguageOption("Русский", "ru");
         AddLanguageOption("English", "en");
+    }
+
+    private void AddSlideshowInterval(string label, int minutes)
+    {
+        var item = new ToolStripMenuItem(label) { Checked = _config.SlideshowIntervalMinutes == minutes };
+        item.Click += (_, _) =>
+        {
+            _config.SlideshowIntervalMinutes = minutes;
+            if (minutes > 0 && string.IsNullOrWhiteSpace(_config.SlideshowFolder))
+            {
+                if (!string.IsNullOrWhiteSpace(_config.ImagePath) && File.Exists(_config.ImagePath))
+                    _config.SlideshowFolder = Path.GetDirectoryName(_config.ImagePath) ?? "";
+            }
+            Program.SaveConfig(_config);
+            UpdateSlideshowTimer();
+        };
+        _slideshowMenu.DropDownItems.Add(item);
     }
 
     private void AddLanguageOption(string label, string langValue)
@@ -1132,12 +1413,10 @@ float4 PSMain(VSOut i) : SV_Target {
         return Native.DefWindowProc(hWnd, msg, wParam, lParam);
     }
 
-    private static IntPtr FindOrSpawnWorkerW()
+    private static IntPtr FindExistingWorkerW()
     {
         IntPtr progman = Native.FindWindow("Progman", null);
         if (progman == IntPtr.Zero) return IntPtr.Zero;
-
-        Native.SendMessageTimeout(progman, 0x052C, new UIntPtr(0xD), new IntPtr(1), 0, 1000, out _);
 
         IntPtr workerW = IntPtr.Zero;
         Native.EnumWindows((top, _) =>
@@ -1152,6 +1431,15 @@ float4 PSMain(VSOut i) : SV_Target {
             workerW = Native.FindWindowEx(progman, IntPtr.Zero, "WorkerW", null);
 
         return workerW;
+    }
+
+    private static IntPtr FindOrSpawnWorkerW()
+    {
+        IntPtr progman = Native.FindWindow("Progman", null);
+        if (progman == IntPtr.Zero) return IntPtr.Zero;
+
+        Native.SendMessageTimeout(progman, 0x052C, new UIntPtr(0xD), new IntPtr(1), 0, 1000, out _);
+        return FindExistingWorkerW();
     }
 
     private List<MonitorTarget> QueryMonitors()
@@ -1252,6 +1540,9 @@ float4 PSMain(VSOut i) : SV_Target {
         {
             SystemEvents.DisplaySettingsChanged -= OnSystemEvent;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            _watchdogTimer.Dispose();
+            _slideshowTimer.Dispose();
             _rebuildTimer.Dispose();
             _eventWatcher.DestroyHandle();
             _trayIcon.Visible = false;
@@ -1320,6 +1611,9 @@ float4 PSMain(VSOut i) : SV_Target {
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
         [DllImport("user32.dll")] public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
+        [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);

@@ -224,3 +224,145 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         return path;
     }
 }
+
+internal sealed class HdrBrightnessSliderControl : Control
+{
+    private readonly Action<float> _onLiveChange;
+    private readonly Action<float> _onCommit;
+    private float _value = 1.0f; // 0.10 .. 1.50
+    private bool _dragging;
+
+    private const float MinVal = 0.10f;
+    private const float MaxVal = 1.50f;
+    private const int TrackPadX = 14;
+
+    public float ExposureValue
+    {
+        get => _value;
+        set
+        {
+            float clamped = Math.Clamp(value, MinVal, MaxVal);
+            if (Math.Abs(clamped - _value) > 0.001f)
+            {
+                _value = clamped;
+                Invalidate();
+            }
+        }
+    }
+
+    public HdrBrightnessSliderControl(float initialExposure, Action<float> onLiveChange, Action<float> onCommit)
+    {
+        _value = Math.Clamp(initialExposure, MinVal, MaxVal);
+        _onLiveChange = onLiveChange;
+        _onCommit = onCommit;
+
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Size = new Size(216, 48);
+        BackColor = System.Drawing.Color.FromArgb(20, 23, 32);
+        Cursor = Cursors.Hand;
+    }
+
+    private void UpdateFromX(int mouseX)
+    {
+        int trackW = Math.Max(1, Width - TrackPadX * 2);
+        float t = Math.Clamp((mouseX - TrackPadX) / (float)trackW, 0f, 1f);
+        float raw = MinVal + t * (MaxVal - MinVal);
+        // Snap gently to 5% increments (smooth feel, easy to hit 100%)
+        float snapped = MathF.Round(raw * 20f) / 20f;
+        snapped = Math.Clamp(snapped, MinVal, MaxVal);
+        if (Math.Abs(snapped - _value) > 0.001f)
+        {
+            _value = snapped;
+            Invalidate();
+            _onLiveChange(_value);
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left)
+        {
+            _dragging = true;
+            Capture = true;
+            UpdateFromX(e.X);
+        }
+        base.OnMouseDown(e);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (_dragging)
+            UpdateFromX(e.X);
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (_dragging && e.Button == MouseButtons.Left)
+        {
+            _dragging = false;
+            Capture = false;
+            UpdateFromX(e.X);
+            _onCommit(_value);
+        }
+        base.OnMouseUp(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(BackColor);
+
+        int pct = (int)MathF.Round(_value * 100f);
+        string title = Strings.BrightnessLabel;
+        string pctText = $"{pct}%";
+
+        using var labelFont = new Font("Segoe UI", 9f, FontStyle.Regular);
+        using var pctFont = new Font("Segoe UI", 9f, FontStyle.Bold);
+        using var labelBrush = new SolidBrush(System.Drawing.Color.FromArgb(165, 176, 198));
+        using var pctBrush = new SolidBrush(System.Drawing.Color.FromArgb(56, 198, 244));
+
+        g.DrawString(title, labelFont, labelBrush, TrackPadX - 1, 5);
+        var pctSize = g.MeasureString(pctText, pctFont);
+        g.DrawString(pctText, pctFont, pctBrush, Width - TrackPadX - pctSize.Width + 2, 5);
+
+        int trackY = 31;
+        int trackH = 5;
+        int trackW = Width - TrackPadX * 2;
+        float t = (_value - MinVal) / (MaxVal - MinVal);
+        int fillW = Math.Max(0, (int)MathF.Round(trackW * t));
+
+        // Base track
+        using (var trackBrush = new SolidBrush(System.Drawing.Color.FromArgb(44, 52, 72)))
+            g.FillRectangle(trackBrush, TrackPadX, trackY, trackW, trackH);
+
+        // 100% reference tick mark
+        float t100 = (1.0f - MinVal) / (MaxVal - MinVal);
+        int tickX = TrackPadX + (int)MathF.Round(trackW * t100);
+        using (var tickPen = new Pen(System.Drawing.Color.FromArgb(95, 108, 136), 1f))
+            g.DrawLine(tickPen, tickX, trackY - 3, tickX, trackY + trackH + 3);
+
+        // Filled luminous HDR gradient track
+        if (fillW > 2)
+        {
+            var fillRect = new Rectangle(TrackPadX, trackY, fillW, trackH);
+            using var grad = new LinearGradientBrush(
+                new Rectangle(TrackPadX, trackY, trackW, trackH),
+                System.Drawing.Color.FromArgb(38, 175, 245),
+                System.Drawing.Color.FromArgb(245, 190, 58),
+                0f);
+            g.FillRectangle(grad, fillRect);
+        }
+
+        // Crisp thumb knob
+        int thumbX = TrackPadX + fillW;
+        int thumbR = _dragging ? 7 : 6;
+        var thumbRect = new Rectangle(thumbX - thumbR, trackY + trackH / 2 - thumbR, thumbR * 2, thumbR * 2);
+        using var thumbBrush = new SolidBrush(System.Drawing.Color.FromArgb(240, 245, 255));
+        using var thumbPen = new Pen(System.Drawing.Color.FromArgb(56, 198, 244), 2f);
+        g.FillEllipse(thumbBrush, thumbRect);
+        g.DrawEllipse(thumbPen, thumbRect);
+    }
+}
+

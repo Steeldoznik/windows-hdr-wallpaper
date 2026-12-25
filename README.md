@@ -6,20 +6,25 @@
 
 <p align="center">
   <strong>True 10-bit HDR desktop wallpapers for Windows 10 &amp; Windows 11 (22H2 / 23H2 / 24H2 / 25H2)</strong><br/>
-  Supports JXR, HDR PNG (PQ/HLG), AVIF, HEIC, JXL, Ultra HDR JPEG, Radiance HDR, and Float TIFF - with built-in <strong>Gloam / MHC2 Gamma 2.2 &amp; 2.4 compensation</strong>.
+  JXR, HDR PNG (PQ/HLG), AVIF, HEIC, JXL, Ultra HDR JPEG, Radiance HDR, Float TIFF - with <strong>Gloam / MHC2 Gamma 2.2 compensation</strong>, <strong>automatic Mica/Acrylic taskbar sync</strong>, <strong>live HDR brightness slider</strong>, and <strong>folder slideshow</strong>.
 </p>
 
 ---
 
 ## Why Use This?
 
-Windows has three frustrating limitations when you keep HDR enabled on an OLED monitor or HDR TV:
+Windows has several frustrating limitations when you keep HDR enabled on an OLED monitor or HDR TV:
 
-1. **Windows 10 and Windows 11 22H2 / 23H2 downsample `.jxr` wallpapers to clipped 8-bit SDR JPEGs:** Even if `.jxr` looks great in the Windows Photos app, setting it as a desktop background silently transcodes it into an 8-bit `TranscodedWallpaper` JPEG with blown-out neon colors.
+1. **Windows 10 and Windows 11 22H2 / 23H2 downsample `.jxr` wallpapers to clipped 8-bit SDR JPEGs:** Even if `.jxr` looks great in Windows Photos, setting it as a desktop background silently transcodes it into an 8-bit `TranscodedWallpaper` JPEG with blown-out neon colors.
 2. **Even Windows 11 24H2 / 25H2 only supports `.jxr` natively:** You still cannot set **HDR PNG (`cICP` PQ/HLG)**, **HDR AVIF / HEIC**, **HDR JPEG XL**, **Google / Android / Lightroom Ultra HDR JPEG (Gain Map)**, or **Radiance `.hdr`** photos as native HDR desktop backgrounds.
 3. **Gloam / Gamma 2.2 MHC2 profiles crush shadows on HDR wallpapers:** If you use [**Gloam**](https://github.com/halideworks/gloam) or `win11-hdr-srgb-to-gamma2.2-icm` to fix Windows' washed-out SDR-in-HDR desktop gamma, that hardware LUT also darkens native HDR desktop wallpapers.
 
-**windows-hdr-wallpaper** solves all three cleanly: it renders your HDR photo natively in 16-bit floating-point linear scRGB (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `G10_NONE_P709`) via **Direct3D 11 + DirectComposition** directly behind your desktop icons (`WorkerW`), idles at **0% CPU / 0% GPU** (~18 MB RAM), and can mathematically cancel out **Gloam / MHC2 Gamma 2.2 or 2.4** on the wallpaper while keeping Gloam active for the rest of Windows.
+**windows-hdr-wallpaper** solves all of these cleanly:
+- Renders native 16-bit floating-point linear scRGB (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `G10_NONE_P709`) via **Direct3D 11 + DirectComposition** directly behind your desktop icons (`WorkerW`) at **0% idle CPU / 0% GPU** (~18 MB RAM).
+- **Automatic Mica / Acrylic taskbar blur sync:** Renders a GPU ITU-R BT.2390 tone-mapped SDR backdrop in < 20 ms and applies it via `IDesktopWallpaper` only to your active HDR display(s), so Windows taskbar translucency matches your HDR wallpaper automatically with zero manual setup.
+- **Gloam / MHC2 Gamma 2.2 & 2.4 compensation:** Mathematically cancels out Gloam's hardware LUT on the wallpaper while keeping Gloam active for Windows SDR UI.
+- **OLED-friendly controls:** Real-time **HDR Brightness slider (10% - 150%)** right in the tray menu + **Folder Slideshow** (`5 / 15 / 30 / 60 min`, shuffle, next wallpaper) to reduce static pixel wear.
+- **Self-healing background attachment:** Automatically recovers on display hotplug / TV power cycle (`WM_DISPLAYCHANGE`), sleep resume (`PowerModeChanged`), `Win + L` unlock (`SessionUnlock`), Explorer restart (`TaskbarCreated`), GPU device reset, plus a zero-CPU 15-second `WorkerW` health watchdog.
 
 ## Download (Releases)
 
@@ -34,7 +39,7 @@ Two single-file 64-bit Windows builds are available on the [**Releases**](../../
 1. Ensure **Use HDR** is turned on in `Settings -> System -> Display -> HDR`.
 2. Download and run `HdrJxrWallpaper-win-x64-standalone.exe`.
 3. On first run, a file dialog opens automatically to choose your HDR image.
-4. Right-click the **HDR** icon in the system tray to switch images, pick a specific monitor (or **All HDR monitors**), toggle **Gloam / MHC2 Gamma 2.2 / 2.4 compensation**, switch UI language (**Auto / Русский / English**), or enable **Start with Windows**.
+4. Right-click the **HDR** icon in the system tray to pick a file or slideshow folder, drag the live **HDR Brightness** slider, pick a monitor (or **All HDR monitors**), toggle **Gloam / MHC2 Gamma 2.2 / 2.4 compensation**, switch UI language (**Auto / Русский / English**), or enable **Start with Windows**.
 
 ## Supported HDR Formats
 
@@ -61,13 +66,6 @@ To fix this without disabling Gloam on your desktop:
 - The HLSL pixel shader queries each monitor's live Windows `SDRWhiteLevel` (`DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`) and pre-applies the exact mathematical inverse (`SrgbToLinear((L / W)^(1/gamma))`) in BT.2020 space below SDR white.
 - When the frame passes through Gloam's hardware LUT, the two transforms cancel out cleanly on the wallpaper, while your taskbar, browsers, and SDR apps retain Gloam's crisp Gamma 2.2 contrast.
 
-## Technical Overview
-
-1. Decodes HDR images into unmanaged `NativeMemory` and uploads once to an immutable GPU texture (`R16G16B16A16_Float` or `R16G16B16A16_UNorm`), freeing CPU memory immediately (~18 MB working set).
-2. Renders a single aspect-fill frame into a **DirectComposition** swapchain (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`).
-3. Parents the `WS_EX_NOREDIRECTIONBITMAP` surface behind desktop icons via `Progman -> 0x052C -> WorkerW` (with Windows 11 24H2 child-`WorkerW` fallback), then idles at **0% CPU / 0% GPU**.
-4. Automatically re-attaches and recovers on display hotplug / TV power cycle (`WM_DISPLAYCHANGE`), sleep resume (`PowerModeChanged`), Explorer restart (`TaskbarCreated`), and GPU device reset (`DXGI_ERROR_DEVICE_REMOVED`).
-
 ## CLI Options
 
 ```powershell
@@ -80,8 +78,8 @@ To fix this without disabling Gloam on your desktop:
 # Target a specific monitor by friendly name or GDI device name
 .\HdrJxrWallpaper.exe "C:\path\to\photo.png" --monitor "OLED TV" --gamma-comp 2.2
 
-# Optional exposure multiplier (default: 1.0)
-.\HdrJxrWallpaper.exe "C:\path\to\photo.hdr" --exposure 1.0
+# Optional brightness / exposure multiplier (default: 1.0)
+.\HdrJxrWallpaper.exe "C:\path\to\photo.hdr" --exposure 0.8
 ```
 
 Configuration and logs are stored in `%APPDATA%\HdrJxrWallpaper\`.
@@ -98,10 +96,10 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o .\dist\net8
 ```
 
-## Known Limitations
+## Notes
 
-- **Taskbar / Mica / Acrylic blur:** Windows samples blur backdrops from the system `TranscodedWallpaper` cache rather than `WorkerW` child windows. Set a properly tone-mapped SDR copy of your wallpaper as the standard Windows background so taskbar translucency matches cleanly.
 - **AVIF / HEIC codecs:** Decoding `.avif` and `.heic` relies on Microsoft's free Windows Store **AV1 Video Extension** and **HEIF Image Extensions**. All other formats (`.jxr`, HDR `.png`, Ultra HDR `.jpg`, `.hdr`, float `.tif`) work out of the box with zero extra software.
+- **SmartScreen:** Releases are unsigned open-source builds compiled transparently via GitHub Actions (`release.yml`), so Windows SmartScreen may show a first-run prompt.
 
 ## License
 
