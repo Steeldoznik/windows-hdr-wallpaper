@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/brightness_demo.gif" width="680" alt="Zero-flicker live HDR exposure slider and OLED Peak Nits Cap dimming demo" />
+  <img src="assets/brightness_demo.webp" width="860" alt="Zero-flicker live HDR exposure slider and OLED Peak Nits Cap dimming demo" />
 </p>
 
 ---
