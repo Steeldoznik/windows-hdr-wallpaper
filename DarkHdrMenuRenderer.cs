@@ -363,8 +363,8 @@ internal sealed class DarkHdrMenuRenderer : ToolStripProfessionalRenderer
         string title = Strings.BrightnessLabel;
         string pctText = $"{pct}%";
 
-        using var labelFont = new Font("Segoe UI", 9f, FontStyle.Regular);
-        using var pctFont = new Font("Segoe UI", 9f, FontStyle.Bold);
+        using var labelFont = new Font("Segoe UI", Math.Max(9f, 12f * DpiScale), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var pctFont = new Font("Segoe UI", Math.Max(9f, 12f * DpiScale), FontStyle.Bold, GraphicsUnit.Pixel);
         using var labelBrush = new SolidBrush(System.Drawing.Color.FromArgb(165, 176, 198));
         using var pctBrush = new SolidBrush(System.Drawing.Color.FromArgb(56, 198, 244));
 

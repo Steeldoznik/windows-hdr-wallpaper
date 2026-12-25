@@ -10,8 +10,7 @@ using System.Windows.Forms;
 namespace HdrJxrWallpaper;
 
 // Borderless, Win11-rounded dark HDR Per-Monitor setup window matching the exact tray menu design system.
-// Uses custom toggle switches, rounded cards, rounded dark buttons, and DarkHdrMenuRenderer dropdown selectors
-// (zero white WinForms combo boxes, zero OS accent titlebar clash, true 10-bit HDR top glow bar).
+// Uses explicit DeviceDpi-scaled Pixel fonts and OnDpiChanged rebuild so layout is 100% crisp at 100%..300% DPI.
 internal sealed class MonitorsForm : Form
 {
     [DllImport("dwmapi.dll")]
@@ -65,16 +64,19 @@ internal sealed class MonitorsForm : Form
     private readonly FlowLayoutPanel _cardsPanel;
     private readonly List<ContextMenuStrip> _ownedPopups = new();
     private bool _rebuilding;
+    private int _builtForDpi;
 
     private float DpiScale => Math.Max(1.0f, DeviceDpi / 96.0f);
     private int S(float px) => (int)MathF.Round(px * DpiScale);
+    private Font PxFont(float px96, FontStyle style = FontStyle.Regular, string family = "Segoe UI")
+        => new Font(family, Math.Max(9f, px96 * DpiScale), style, GraphicsUnit.Pixel);
 
     protected override CreateParams CreateParams
     {
         get
         {
             var cp = base.CreateParams;
-            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW for crisp depth on Win10/11
+            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
             return cp;
         }
     }
@@ -108,13 +110,16 @@ internal sealed class MonitorsForm : Form
         Icon = appIcon;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
+        AutoScaleMode = AutoScaleMode.None; // We handle exact PerMonitorV2 scaling cleanly via DeviceDpi
         ShowInTaskbar = false;
-        TopMost = false;
         KeyPreview = true;
         BackColor = BgColor;
         ForeColor = TextColor;
-        Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
         DoubleBuffered = true;
+
+        // Place near cursor BEFORE creating handle so Windows initializes DeviceDpi for the target monitor immediately
+        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(wa.Left + wa.Width / 4, wa.Top + wa.Height / 4);
 
         KeyDown += (_, e) =>
         {
@@ -123,17 +128,14 @@ internal sealed class MonitorsForm : Form
         };
         HandleCreated += (_, _) => EnableDarkRoundedWindow(Handle);
 
-        // Custom sleek dark header bar (draggable, sits right below the 3px HDR glow strip)
         _headerPanel = new Panel
         {
             Dock = DockStyle.Top,
-            Height = S(44),
             BackColor = BgColor
         };
         _headerPanel.MouseDown += OnHeaderDragMouseDown;
         _headerPanel.Paint += (_, pe) =>
         {
-            // Full-width top rainbow bar (SDR fallback; overlaid by true 10-bit HDR glow on HDR screens)
             int w = Math.Max(4, _headerPanel.Width);
             int barH = Math.Max(3, S(3));
             using (var grad = new LinearGradientBrush(new Rectangle(0, 0, w, barH), System.Drawing.Color.Red, System.Drawing.Color.Blue, 0f))
@@ -154,11 +156,9 @@ internal sealed class MonitorsForm : Form
                 pe.Graphics.FillRectangle(grad, 0, 0, w, barH);
             }
 
-            // App icon
             int icoSz = S(18);
             pe.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
             pe.Graphics.DrawIcon(_appIcon, new Rectangle(S(14), S(15), icoSz, icoSz));
-            // Subtle bottom divider
             using var pen = new Pen(DividerColor, 1f);
             pe.Graphics.DrawLine(pen, S(14), _headerPanel.Height - 1, _headerPanel.Width - S(14), _headerPanel.Height - 1);
         };
@@ -167,15 +167,13 @@ internal sealed class MonitorsForm : Form
         {
             Text = Strings.MonitorsWindowTitle,
             AutoSize = true,
-            Font = new Font("Segoe UI Semibold", 10f, FontStyle.Regular),
             ForeColor = TextColor,
-            BackColor = System.Drawing.Color.Transparent,
-            Location = new Point(S(40), S(14))
+            BackColor = System.Drawing.Color.Transparent
         };
         _titleLabel.MouseDown += OnHeaderDragMouseDown;
         _headerPanel.Controls.Add(_titleLabel);
 
-        _closeBtn = new CloseButtonControl { Size = new Size(S(32), S(28)) };
+        _closeBtn = new CloseButtonControl();
         _closeBtn.Click += (_, _) => Close();
         _headerPanel.Controls.Add(_closeBtn);
         _headerPanel.Resize += (_, _) =>
@@ -183,19 +181,13 @@ internal sealed class MonitorsForm : Form
             _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
         };
 
-        // Top toggle row ("All HDR monitors")
         _allHdrBar = new Panel
         {
             Dock = DockStyle.Top,
-            Height = S(42),
             BackColor = BgColor
         };
 
-        _allHdrToggle = new DarkToggleSwitch
-        {
-            Location = new Point(S(16), S(11)),
-            Size = new Size(S(38), S(20))
-        };
+        _allHdrToggle = new DarkToggleSwitch();
         _allHdrToggle.CheckedChanged += (_, _) =>
         {
             if (_rebuilding) return;
@@ -208,22 +200,18 @@ internal sealed class MonitorsForm : Form
         {
             Text = Strings.AllHdrMonitors,
             AutoSize = true,
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
             ForeColor = TextColor,
-            Location = new Point(S(62), S(11)),
             Cursor = Cursors.Hand
         };
         _allHdrLabel.Click += (_, _) => _allHdrToggle.Checked = !_allHdrToggle.Checked;
         _allHdrBar.Controls.Add(_allHdrLabel);
 
-        // Cards container
         _cardsPanel = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             AutoScroll = true,
-            Padding = new Padding(S(14), S(2), S(14), S(12)),
             BackColor = BgColor
         };
 
@@ -234,6 +222,49 @@ internal sealed class MonitorsForm : Form
         _glowHost.AttachToForm(this, isGloamTheme: false);
         RebuildCards();
         PositionOnCursorMonitor();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (_builtForDpi != DeviceDpi)
+        {
+            RebuildCards();
+            PositionOnCursorMonitor();
+        }
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (!IsDisposed && _builtForDpi != DeviceDpi)
+        {
+            RebuildCards();
+        }
+    }
+
+    private void ApplyChromeDpiLayout()
+    {
+        _headerPanel.Height = S(44);
+        ReplaceFont(_titleLabel, PxFont(13.5f, FontStyle.Regular, "Segoe UI Semibold"));
+        _titleLabel.Location = new Point(S(40), S(14));
+        _closeBtn.Size = new Size(S(32), S(28));
+        _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
+
+        _allHdrBar.Height = S(42);
+        _allHdrToggle.Location = new Point(S(16), S(11));
+        _allHdrToggle.Size = new Size(S(38), S(20));
+        ReplaceFont(_allHdrLabel, PxFont(13f));
+        _allHdrLabel.Location = new Point(S(62), S(11));
+
+        _cardsPanel.Padding = new Padding(S(14), S(2), S(14), S(12));
+    }
+
+    private static void ReplaceFont(Control c, Font newFont)
+    {
+        var old = c.Font;
+        c.Font = newFont;
+        old?.Dispose();
     }
 
     private void OnHeaderDragMouseDown(object? sender, MouseEventArgs e)
@@ -248,31 +279,10 @@ internal sealed class MonitorsForm : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        var g = e.Graphics;
-        int w = Math.Max(4, ClientSize.Width);
-        int h = Math.Max(3, S(3));
-
-        // Full-width top rainbow bar (SDR fallback; overlaid by true 10-bit HDR glow on HDR screens)
-        using var grad = new LinearGradientBrush(new Rectangle(0, 0, w, h), System.Drawing.Color.Red, System.Drawing.Color.Blue, 0f);
-        grad.InterpolationColors = new ColorBlend
-        {
-            Colors = new[]
-            {
-                System.Drawing.Color.FromArgb(255, 36, 76),
-                System.Drawing.Color.FromArgb(255, 138, 6),
-                System.Drawing.Color.FromArgb(255, 230, 12),
-                System.Drawing.Color.FromArgb(12, 245, 122),
-                System.Drawing.Color.FromArgb(6, 210, 255),
-                System.Drawing.Color.FromArgb(82, 112, 255)
-            },
-            Positions = new[] { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f }
-        };
-        g.FillRectangle(grad, 0, 0, w, h);
-
         if (Environment.OSVersion.Version.Build < 22000)
         {
             using var pen = new Pen(CardBorder, 1f);
-            g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
         }
     }
 
@@ -297,6 +307,9 @@ internal sealed class MonitorsForm : Form
         _rebuilding = true;
         try
         {
+            _builtForDpi = DeviceDpi;
+            ApplyChromeDpiLayout();
+
             Text = Strings.MonitorsWindowTitle;
             _titleLabel.Text = Strings.MonitorsWindowTitle;
             _allHdrLabel.Text = Strings.AllHdrMonitors;
@@ -315,9 +328,9 @@ internal sealed class MonitorsForm : Form
                 c.Dispose();
             }
 
-            int formW = S(508);
+            int formW = S(524);
             int cardW = formW - S(28);
-            int cardH = S(114);
+            int cardH = S(116);
             int cardGap = S(10);
 
             var nameCounts = monitors.GroupBy(m => m.FriendlyName, StringComparer.OrdinalIgnoreCase)
@@ -350,7 +363,7 @@ internal sealed class MonitorsForm : Form
                 var capturedMon = mon;
                 var capturedAll = monitors;
 
-                // Row 1: Modern Toggle Switch + Monitor Name + HDR/SDR spec pill
+                // Row 1: Toggle + Name + Spec Badge
                 var toggle = new DarkToggleSwitch
                 {
                     Checked = isActive,
@@ -369,10 +382,10 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = title,
                     AutoSize = true,
-                    Font = new Font("Segoe UI Semibold", 10f, FontStyle.Regular),
+                    Font = PxFont(13.5f, FontStyle.Regular, "Segoe UI Semibold"),
                     ForeColor = isActive ? TextColor : MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(S(58), S(12)),
+                    Location = new Point(S(58), S(13)),
                     Cursor = Cursors.Hand
                 };
                 nameLbl.Click += (_, _) => toggle.Checked = !toggle.Checked;
@@ -385,7 +398,7 @@ internal sealed class MonitorsForm : Form
                 badge.Location = new Point(cardW - badge.Width - S(14), S(12));
                 card.Controls.Add(badge);
 
-                // Row 2: Current wallpaper text + Pick (primary cyan) + Reset buttons
+                // Row 2: Wallpaper filename + Choose + Reset buttons
                 string wpText;
                 if (!isActive)
                     wpText = Strings.MonitorUsingWindowsWallpaper;
@@ -398,7 +411,7 @@ internal sealed class MonitorsForm : Form
 
                 var btnReset = new DarkRoundedButton(Strings.MonitorResetShort, isPrimary: false, DpiScale)
                 {
-                    Size = new Size(S(80), S(27)),
+                    Size = new Size(S(84), S(28)),
                     Enabled = hasCustom
                 };
                 btnReset.Location = new Point(cardW - btnReset.Width - S(14), S(43));
@@ -411,7 +424,7 @@ internal sealed class MonitorsForm : Form
 
                 var btnPick = new DarkRoundedButton(Strings.MonitorPickShort, isPrimary: true, DpiScale)
                 {
-                    Size = new Size(S(92), S(27))
+                    Size = new Size(S(96), S(28))
                 };
                 btnPick.Location = new Point(btnReset.Left - btnPick.Width - S(7), S(43));
                 btnPick.Click += (_, _) =>
@@ -425,23 +438,23 @@ internal sealed class MonitorsForm : Form
                 {
                     Text = wpText,
                     AutoEllipsis = true,
-                    Font = new Font("Segoe UI", 9f, FontStyle.Regular),
+                    Font = PxFont(12.2f),
                     ForeColor = hasCustom ? TextColor : MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(S(14), S(47)),
+                    Location = new Point(S(14), S(48)),
                     Size = new Size(Math.Max(S(120), btnPick.Left - S(22)), S(20))
                 };
                 card.Controls.Add(wpLabel);
 
-                // Row 3: Custom dark pill dropdown selectors (using DarkHdrMenuRenderer + HDR glow bar!)
+                // Row 3: Per-monitor Gloam + Scale pill selectors
                 var lblGamma = new Label
                 {
                     Text = "Gloam:",
                     AutoSize = true,
-                    Font = new Font("Segoe UI", 8.8f, FontStyle.Regular),
+                    Font = PxFont(12f),
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(S(14), S(81))
+                    Location = new Point(S(14), S(82))
                 };
                 card.Controls.Add(lblGamma);
 
@@ -452,10 +465,11 @@ internal sealed class MonitorsForm : Form
                     "Gamma24" => "Gamma 2.4",
                     _ => $"{Strings.GlobalShort} ({cfg.GammaCompensation})"
                 };
+                int gammaLeft = S(14) + TextRenderer.MeasureText("Gloam:", lblGamma.Font).Width + S(4);
                 var selGamma = new DarkSelectPill(gammaDisplay, isGloamAccent: !string.IsNullOrWhiteSpace(mc?.GammaCompensation), DpiScale)
                 {
-                    Location = new Point(lblGamma.Right + S(6), S(76)),
-                    Size = new Size(S(146), S(26))
+                    Location = new Point(gammaLeft, S(77)),
+                    Size = new Size(S(152), S(27))
                 };
                 selGamma.Click += (_, _) =>
                 {
@@ -470,14 +484,15 @@ internal sealed class MonitorsForm : Form
                 };
                 card.Controls.Add(selGamma);
 
+                string scaleLblTxt = $"{Strings.ScaleShort}:";
                 var lblScale = new Label
                 {
-                    Text = $"{Strings.ScaleShort}:",
+                    Text = scaleLblTxt,
                     AutoSize = true,
-                    Font = new Font("Segoe UI", 8.8f, FontStyle.Regular),
+                    Font = PxFont(12f),
                     ForeColor = MutedColor,
                     BackColor = System.Drawing.Color.Transparent,
-                    Location = new Point(selGamma.Right + S(18), S(81))
+                    Location = new Point(selGamma.Right + S(16), S(82))
                 };
                 card.Controls.Add(lblScale);
 
@@ -488,10 +503,11 @@ internal sealed class MonitorsForm : Form
                     "Stretch" => "Stretch",
                     _ => $"{Strings.GlobalShort} ({cfg.ScaleMode})"
                 };
+                int scaleLeft = lblScale.Left + TextRenderer.MeasureText(scaleLblTxt, lblScale.Font).Width + S(4);
                 var selScale = new DarkSelectPill(scaleDisplay, isGloamAccent: false, DpiScale)
                 {
-                    Location = new Point(lblScale.Right + S(6), S(76)),
-                    Size = new Size(Math.Max(S(120), cardW - lblScale.Right - S(20)), S(26))
+                    Location = new Point(scaleLeft, S(77)),
+                    Size = new Size(Math.Max(S(116), cardW - scaleLeft - S(14)), S(27))
                 };
                 selScale.Click += (_, _) =>
                 {
@@ -509,11 +525,12 @@ internal sealed class MonitorsForm : Form
                 _cardsPanel.Controls.Add(card);
             }
 
-            // Fit form tightly to exact content height (zero empty dead space at bottom!)
             int contentH = _headerPanel.Height + _allHdrBar.Height + S(14) + monitors.Count * (cardH + cardGap);
-            int maxH = Math.Min(S(600), Screen.FromPoint(Cursor.Position).WorkingArea.Height - S(64));
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int maxH = Math.Min(S(640), wa.Height - S(64));
             ClientSize = new Size(formW, Math.Clamp(contentH, S(180), maxH));
             _closeBtn.Location = new Point(_headerPanel.Width - _closeBtn.Width - S(8), S(9));
+            _headerPanel.Invalidate();
 
             _cardsPanel.ResumeLayout();
         }
@@ -554,15 +571,15 @@ internal sealed class MonitorsForm : Form
         {
             int dark = 1;
             DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-            int round = 2; // DWMWCP_ROUND
+            int round = 2;
             DwmSetWindowAttribute(hwnd, 33, ref round, sizeof(int));
-            int borderColor = 0x0044322A; // matches tray menu border
+            int borderColor = 0x0044322A;
             DwmSetWindowAttribute(hwnd, 34, ref borderColor, sizeof(int));
         }
         catch { }
     }
 
-    // --- Custom cohesive dark UI sub-controls ---
+    // --- Custom cohesive dark UI sub-controls (all Pixel-sized by explicit scale for exact PerMonitorV2 fidelity) ---
 
     private sealed class RoundedCardPanel : Panel
     {
@@ -644,7 +661,7 @@ internal sealed class MonitorsForm : Form
                 g.DrawPath(pen, trackPath);
             }
 
-            int knobPad = 3;
+            int knobPad = Math.Max(2, trackRect.Height / 6);
             int knobDia = Math.Max(6, trackRect.Height - knobPad * 2);
             int knobX = _checked ? (trackRect.Right - knobPad - knobDia) : (trackRect.Left + knobPad);
             int knobY = trackRect.Top + knobPad;
@@ -667,7 +684,7 @@ internal sealed class MonitorsForm : Form
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", 8.8f, isPrimary ? FontStyle.Bold : FontStyle.Regular);
+            Font = new Font("Segoe UI", Math.Max(9f, 12f * scale), isPrimary ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
             Cursor = Cursors.Hand;
         }
 
@@ -733,7 +750,7 @@ internal sealed class MonitorsForm : Form
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", 8.6f, FontStyle.Regular);
+            Font = new Font("Segoe UI", Math.Max(9f, 11.8f * scale), FontStyle.Regular, GraphicsUnit.Pixel);
             Cursor = Cursors.Hand;
         }
 
@@ -758,12 +775,11 @@ internal sealed class MonitorsForm : Form
             using (var pen = new Pen(borderCol, 1f)) g.DrawPath(pen, path);
 
             int padL = (int)MathF.Round(8f * _scale);
-            int chevronW = (int)MathF.Round(18f * _scale);
+            int chevronW = (int)MathF.Round(20f * _scale);
             var textRect = new Rectangle(padL, 0, Math.Max(10, Width - padL - chevronW), Height);
             TextRenderer.DrawText(g, Text, Font, textRect, TextColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            // Crisp custom anti-aliased chevron arrow
             int cx = Width - (int)MathF.Round(11f * _scale);
             int cy = Height / 2 - (int)MathF.Round(1f * _scale);
             int sz = Math.Max(3, (int)MathF.Round(3.5f * _scale));
@@ -785,18 +801,16 @@ internal sealed class MonitorsForm : Form
     private sealed class BadgePillLabel : Control
     {
         private readonly bool _isHdr;
-        private readonly float _scale;
 
         public BadgePillLabel(string text, bool isHdr, float scale)
         {
             Text = text;
             _isHdr = isHdr;
-            _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = System.Drawing.Color.Transparent;
-            Font = new Font("Segoe UI", 8.2f, isHdr ? FontStyle.Bold : FontStyle.Regular);
-            var sz = TextRenderer.MeasureText(text, Font);
-            Size = new Size(sz.Width + (int)MathF.Round(12f * scale), (int)MathF.Round(21f * scale));
+            Font = new Font("Segoe UI", Math.Max(9f, 11.2f * scale), isHdr ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            var sz = TextRenderer.MeasureText(text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            Size = new Size(sz.Width + (int)MathF.Round(16f * scale), (int)MathF.Round(22f * scale));
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -839,7 +853,7 @@ internal sealed class MonitorsForm : Form
 
             if (_hovered)
             {
-                using var path = BuildRoundRect(new Rectangle(1, 1, Width - 3, Height - 3), 5);
+                using var path = BuildRoundRect(new Rectangle(1, 1, Width - 3, Height - 3), Math.Max(4, Height / 5));
                 using var fill = new SolidBrush(System.Drawing.Color.FromArgb(182, 44, 58));
                 g.FillPath(fill, path);
             }
@@ -847,7 +861,7 @@ internal sealed class MonitorsForm : Form
             int cx = Width / 2;
             int cy = Height / 2;
             int s = Math.Max(4, Height / 6);
-            using var pen = new Pen(_hovered ? System.Drawing.Color.White : MutedColor, 1.6f)
+            using var pen = new Pen(_hovered ? System.Drawing.Color.White : MutedColor, Math.Max(1.5f, Height / 17f))
             {
                 StartCap = LineCap.Round,
                 EndCap = LineCap.Round
