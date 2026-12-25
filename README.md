@@ -89,6 +89,10 @@ All release binaries are built automatically from source via [GitHub Actions](.g
    - Drag the live **Brightness &amp; OLED Care** slider or set an **OLED Peak Nits Cap**,
    - Enable **Explorer menu (Set as HDR Wallpaper)**, **Gloam Gamma 2.2 / 2.4**, **Slideshow**, **Restore Windows wallpaper on exit**, or **Start with Windows**.
 
+### Recommended Windows HDR Setup (Optional, for Best Quality)
+- **Enable true 10-bit RGB Full output:** Check `Settings -> System -> Display -> Advanced display` and verify **Bit depth: 10-bit**. If your GPU driver defaults to `8-bit with dithering` or `YCbCr 4:2:2` (common on HDMI TVs), switch to **10 bpc / RGB / Full** in **NVIDIA Control Panel** (`Change resolution -> Use NVIDIA color settings`) or **AMD Adrenalin** (`Display -> Color Depth & Pixel Format`) to eliminate subtle sky/gradient banding.
+- **Calibrate your HDR display (Windows 11):** Run Microsoft's official [**Windows HDR Calibration**](https://apps.microsoft.com/detail/9N7F2SM5D1LR) app (also accessible via `Settings -> System -> Display -> HDR -> HDR display calibration`) to create an accurate min/max luminance profile for your monitor or OLED TV. If you use **Gloam / MHC2 Gamma 2.2** instead, enable **Gloam Gamma 2.2** compensation in this app's tray menu so shadows stay uncrushed.
+
 ---
 
 ## Supported Formats
