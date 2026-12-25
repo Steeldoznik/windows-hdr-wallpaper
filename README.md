@@ -139,8 +139,8 @@ No. It renders a single static frame only when you change the wallpaper or move 
 **Why does taskbar blur / Mica match my HDR wallpaper?**
 Because Windows' built-in taskbar blur reads the system SDR wallpaper instead of `WorkerW`, this app automatically generates a clean BT.2390 tone-mapped SDR backdrop behind the scenes and restores your original Windows wallpaper if you turn sync off, disable a monitor, or exit the app (configurable).
 
-**Можно ли ставить разные 10-битные HDR-обои на каждый монитор на Windows 10 / 11?**
-Да - в меню трея выберите **Мониторы -> Настроить обои по мониторам...**, чтобы независимо включить нужные экраны, выбрать свои HDR-обои (`.jxr`, `.png`, `.avif`, `.heic`, `.hdr`, Ultra HDR `.jpg`), задать масштаб (`Fill / Fit OLED / Stretch`) и компенсацию **Gloam Gamma 2.2 / 2.4** отдельно для каждого дисплея.
+**Can I set different 10-bit HDR wallpapers on each monitor in Windows 10 / 11?**
+Yes - in the tray menu, open **Monitors -> Configure per-monitor wallpapers...** to enable or disable individual displays, pick a custom HDR wallpaper (`.jxr`, `.png`, `.avif`, `.heic`, `.hdr`, Ultra HDR `.jpg`), and configure scaling (`Fill / Fit OLED / Stretch`) and **Gloam Gamma 2.2 / 2.4** compensation independently per display.
 
 ---
 
