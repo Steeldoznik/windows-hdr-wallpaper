@@ -81,7 +81,7 @@ All release binaries are built automatically from source via [GitHub Actions](.g
 ## Key Features
 
 - **Optimized 10-bit HDR10 PQ pipeline (with FP16 scRGB &amp; SDR fallbacks):** Renders native `DXGI_FORMAT_R10G10B10A2_UNORM` (`G2084_NONE_P2020`) with triangular PDF dithering (preserving pure `0.0` OLED black without banding) via **Direct3D 11 + DirectComposition**, cutting SwapChain VRAM in half compared to FP16 while automatically falling back to `R16G16B16A16_FLOAT` (`G10_NONE_P709`) if needed. Manually enabled SDR displays receive smooth BT.2390 tone-mapped `B8G8R8A8_UNORM` output instead of clipping.
-- **0% Idle CPU/GPU &amp; Automatic Idle VRAM Trim:** Renders a single static frame only on changes (zero VRR/G-Sync flicker). After 45 seconds of inactivity, decoded source textures and mipmaps are automatically evicted from GPU VRAM while the SwapChain remains active at 0% GPU.
+- **0% Idle CPU/GPU &amp; Low VRAM (~75 MB at 4K):** Renders a single static frame only on changes (zero VRR/G-Sync flicker). After 45 seconds of inactivity, decoded source textures and mipmaps are automatically evicted from GPU VRAM while the 10-bit SwapChain stays active at 0% GPU (~75 MB VRAM per 4K display, ~40-45 MB at 1440p).
 - **Per-Monitor HDR Wallpapers &amp; Dedicated Dark Setup Window:** Open **Monitors -> Configure per-monitor wallpapers...** to enable/disable individual screens, assign different HDR wallpapers per monitor, and configure per-monitor **Gloam Gamma** and **Fill / Fit (OLED black) / Stretch** scaling. Accurate HDR vs SDR Auto Color Management (ACM) detection prevents Windows 11 ACM SDR monitors from being misidentified as HDR.
 - **OLED Care (Peak Nits Cap + Live Brightness Slider):**
   - **Live HDR Brightness slider (10% - 150%)** right in the tray menu (`PerMonitorV2` DPI-aware).
@@ -185,7 +185,7 @@ Configuration, original wallpaper backups, and rotating logs (`app.log` / `app.p
 Yes. It bypasses Windows' SDR `TranscodedWallpaper` JPEG transcoder completely and renders the original 10/16-bit HDR data straight through Direct3D 11 + DirectComposition.
 
 **Does it hurt gaming FPS or use GPU in the background?**
-No. It renders a single static frame only when you change the wallpaper or move a setting, so idle usage is **0% CPU / 0% GPU** (no VRR flicker), ~24 MB RAM, and source textures are evicted from VRAM after 45 seconds of inactivity. Both slideshow and watchdog checks automatically pause whenever a fullscreen or borderless game is active.
+No. It renders a single static frame only when you change the wallpaper or move a setting, so idle usage is **0% CPU / 0% GPU** (no VRR flicker), **~24 MB RAM**, and **~75 MB VRAM per 4K display** (~40-45 MB at 1440p) after source textures are automatically evicted from VRAM at 45 seconds of inactivity. Both slideshow and watchdog checks automatically pause whenever a fullscreen or borderless game is active.
 
 **Why does taskbar blur / Mica match my HDR wallpaper?**
 Because Windows' built-in taskbar blur reads the system SDR wallpaper instead of `WorkerW`, this app automatically generates a clean BT.2390 tone-mapped SDR backdrop behind the scenes and restores your original Windows wallpaper if you turn sync off, disable a monitor, or exit the app (configurable).
