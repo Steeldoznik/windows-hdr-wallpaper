@@ -5,9 +5,16 @@
 <h1 align="center">windows-hdr-wallpaper</h1>
 
 <p align="center">
-  <strong>True 10-bit HDR desktop wallpapers for Windows 10 &amp; Windows 11 (22H2 / 23H2 / 24H2 / 25H2)</strong><br/>
-  Windows 10 &amp; Win 11 22H2-23H2 clip <code>.jxr</code> wallpapers to 8-bit SDR - and even Win 11 24H2+ ignores HDR PNG, Ultra HDR JPEG, AVIF, HEIC, Radiance HDR, and gets crushed by Gloam Gamma 2.2.<br/>
-  <strong>windows-hdr-wallpaper</strong> renders real 10-bit HDR10 PQ wallpapers per monitor at <strong>0% idle CPU/GPU (~24 MB RAM)</strong> with <strong>OLED Peak Nits Cap</strong>, <strong>Gloam / MHC2 compensation</strong>, and <strong>automatic Mica/Acrylic taskbar sync</strong>.
+  <strong>True 10-bit HDR desktop wallpapers for Windows 10 &amp; Windows 11</strong><br/>
+  Per-monitor HDR wallpapers, OLED Peak Nits Cap, Gloam Gamma 2.2 compensation, and automatic Mica/Acrylic taskbar sync.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Steeldoznik/windows-hdr-wallpaper/releases/latest"><img src="https://img.shields.io/github/v/release/Steeldoznik/windows-hdr-wallpaper?style=flat-square&color=38c6f4" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(22H2--25H2)-2563eb?style=flat-square" alt="Windows 10 / 11" />
+  <img src="https://img.shields.io/badge/Pipeline-10--bit%20HDR10%20PQ-0ea5e9?style=flat-square" alt="10-bit HDR10 PQ" />
+  <img src="https://img.shields.io/badge/Idle%20CPU%20%2F%20GPU-0%25%20(~24%20MB%20RAM)-10b981?style=flat-square" alt="0% Idle CPU/GPU" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
